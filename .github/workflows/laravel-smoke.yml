@@ -239,3 +239,83 @@ jobs:
         with:
           name: functional-smoke-evidence
           path: evidence/
+
+      - name: Build production runtime candidates
+        run: |
+          set -eux
+          mkdir -p runtime-evidence
+          cat > php-app/Dockerfile.fpm <<'DOCKER'
+          FROM php:8.5.13-fpm
+          RUN apt-get update && apt-get install -y --no-install-recommends libpq-dev && docker-php-ext-install pdo_pgsql opcache && pecl install redis && docker-php-ext-enable redis && rm -rf /var/lib/apt/lists/*
+          WORKDIR /app
+          COPY . /app
+          RUN chown -R www-data:www-data storage bootstrap/cache
+          RUN echo 'opcache.enable=1' > /usr/local/etc/php/conf.d/lab.ini
+          DOCKER
+          cat > php-app/Dockerfile.octane <<'DOCKER'
+          FROM dunglas/frankenphp:php8.5
+          RUN install-php-extensions pdo_pgsql redis opcache
+          WORKDIR /app
+          COPY . /app
+          RUN echo 'opcache.enable=1' > /usr/local/etc/php/conf.d/lab.ini
+          DOCKER
+          docker build -f php-app/Dockerfile.fpm -t lab-fpm php-app
+          docker build -f php-app/Dockerfile.octane -t lab-octane php-app
+          docker pull nginx:1.28
+          docker image inspect lab-fpm lab-octane nginx:1.28 > runtime-evidence/images.json
+          docker run --rm --entrypoint php lab-fpm -v > runtime-evidence/fpm-version.txt
+          docker run --rm --entrypoint php lab-octane -v > runtime-evidence/octane-php-version.txt
+          docker run --rm --entrypoint frankenphp lab-octane version > runtime-evidence/frankenphp-version.txt
+          lscpu > runtime-evidence/cpu.txt
+          free -m > runtime-evidence/memory.txt
+      - name: Production runtime HTTP smoke
+        run: |
+          set -eux
+          trap 'docker logs lab-fpm 2>&1 || true; docker logs lab-nginx 2>&1 || true; docker logs lab-octane 2>&1 || true; docker rm -f lab-fpm lab-nginx lab-octane 2>/dev/null || true' EXIT
+          cat > runtime.env <<'ENV'
+          APP_ENV=production
+          APP_DEBUG=false
+          APP_KEY=base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+          DB_CONNECTION=pgsql
+          DB_HOST=127.0.0.1
+          DB_PORT=55432
+          DB_DATABASE=lab
+          DB_USERNAME=lab
+          DB_PASSWORD=lab-only
+          REDIS_URL=redis://127.0.0.1:56379
+          REDIS_CLIENT=phpredis
+          REDIS_PREFIX=
+          REDIS_DB=0
+          SESSION_DRIVER=array
+          CACHE_STORE=array
+          ENV
+          cat > nginx.conf <<'NGINX'
+          events {}
+          http {
+            access_log off;
+            server {
+              listen 127.0.0.1:8002;
+              root /app/public;
+              location / { try_files $uri /index.php?$query_string; }
+              location = /index.php {
+                include fastcgi_params;
+                fastcgi_param SCRIPT_FILENAME /app/public/index.php;
+                fastcgi_pass 127.0.0.1:9000;
+              }
+            }
+          }
+          NGINX
+          docker run -d --name lab-fpm --network host --env-file runtime.env --cpuset-cpus 0,1 --memory 1792m lab-fpm
+          docker run -d --name lab-nginx --network host --cpuset-cpus 0,1 --memory 256m -v "$PWD/nginx.conf:/etc/nginx/nginx.conf:ro" -v "$PWD/php-app/public:/app/public:ro" nginx:1.28
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:8002/api/ping && break; sleep 1; done
+          curl --fail-with-body http://127.0.0.1:8002/api/products/42
+          docker rm -f lab-nginx lab-fpm
+          docker run -d --name lab-octane --network host --env-file runtime.env --cpuset-cpus 0,1 --memory 2g --entrypoint php lab-octane artisan octane:start --server=frankenphp --host=127.0.0.1 --port=8003 --workers=2 --max-requests=1000
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:8003/api/ping && break; sleep 1; done
+          curl --fail-with-body http://127.0.0.1:8003/api/products/42
+          curl --fail-with-body http://127.0.0.1:8003/api/catalog/featured
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: production-runtime-evidence
+          path: runtime-evidence/
