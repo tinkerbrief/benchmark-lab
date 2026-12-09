@@ -80,8 +80,8 @@ jobs:
           Route::post('/products', function(Request $r) {
               $d=$r->only(['name','price_cents','stock','category_id']);
               if (!is_string($d['name']??null)||strlen($d['name'])<1||strlen($d['name'])>100||!is_int($d['price_cents']??null)||$d['price_cents']<0||$d['price_cents']>100000000||!is_int($d['stock']??null)||$d['stock']<0||$d['stock']>1000000||!is_int($d['category_id']??null)||$d['category_id']<1||$d['category_id']>100) return response()->json(['error'=>'invalid input'],422);
-              $id=DB::table('products')->insertGetId($d);
-              return response()->json(DB::table('products')->where('id',$id)->first(),201);
+                  $p=DB::selectOne('INSERT INTO products(name,price_cents,stock,category_id) VALUES(?,?,?,?) RETURNING *',[$d['name'],$d['price_cents'],$d['stock'],$d['category_id']]);
+              return response()->json($p,201);
           });
           Route::patch('/products/{id}/stock', function(Request $r,$id) {
               $delta=$r->input('delta');
@@ -195,9 +195,10 @@ jobs:
           SERVER_PORT: '8001'
         run: |
           set -eu
+          trap 'cat php.log go.log 2>/dev/null || true' ERR
           # Artisan development server is used only for functional smoke, never timing.
           (cd php-app && php artisan config:clear && php artisan serve --host=127.0.0.1 --port=8000) >php.log 2>&1 &
-          (cd go-app && ./lab) >go.log 2>&1 &
+          (cd go-app && SESSION_DRIVER=memory CACHE_STORE=memory ./lab) >go.log 2>&1 &
           for port in 8000 8001; do
             for i in $(seq 1 60); do curl -fsS http://127.0.0.1:$port/api/ping && break; sleep 1; done
             curl -fsS http://127.0.0.1:$port/api/ping
@@ -232,6 +233,7 @@ jobs:
           cp php-app/composer.lock evidence/ 2>/dev/null || true
           cp go-app/go.mod go-app/go.sum evidence/ 2>/dev/null || true
           cp php.log go.log evidence/ 2>/dev/null || true
+          cat php.log go.log 2>/dev/null || true
       - uses: actions/upload-artifact@v6
         if: always()
         with:
