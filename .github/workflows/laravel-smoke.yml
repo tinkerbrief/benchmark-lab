@@ -198,10 +198,10 @@ jobs:
           trap 'cat php.log go.log 2>/dev/null || true' ERR
           # Artisan development server is used only for functional smoke, never timing.
           (cd php-app && php artisan config:clear && php artisan serve --host=127.0.0.1 --port=8000) >php.log 2>&1 &
-          (cd go-app && DB_CONNECTION= SESSION_DRIVER=memory CACHE_STORE=memory ./lab) >go.log 2>&1 &
+          (cd go-app && APP_URL=http://127.0.0.1:8001 DB_CONNECTION= SESSION_DRIVER=memory CACHE_STORE=memory ./lab) >go.log 2>&1 &
           for port in 8000 8001; do
-            for i in $(seq 1 60); do curl -fsS http://127.0.0.1:$port/api/ping && break; sleep 1; done
-            curl -fsS http://127.0.0.1:$port/api/ping
+            for i in $(seq 1 15); do curl -fsS http://127.0.0.1:$port/api/ping && break; sleep 1; done
+            curl --fail-with-body -sS http://127.0.0.1:$port/api/ping
           done
           python3 - <<'PY'
           import json, urllib.request, urllib.error
