@@ -18,7 +18,7 @@ jobs:
           POSTGRES_PASSWORD: lab-only
           POSTGRES_DB: lab
         ports: ['55432:5432']
-        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 20
+        options: --health-cmd "pg_isready -U lab -d lab" --health-interval 5s --health-timeout 5s --health-retries 20
       redis:
         image: redis:7.4.5
         ports: ['56379:6379']
@@ -254,7 +254,8 @@ jobs:
           DOCKER
           cat > php-app/Dockerfile.octane <<'DOCKER'
           FROM dunglas/frankenphp:php8.5
-          RUN install-php-extensions pdo_pgsql redis
+          RUN install-php-extensions pdo_pgsql redis pcntl
+          RUN php -r 'exit(defined("SIGINT") && defined("SIGTERM") && defined("SIGHUP") ? 0 : 1);'
           WORKDIR /app
           COPY . /app
           RUN echo 'opcache.enable=1' > /usr/local/etc/php/conf.d/lab.ini
@@ -311,7 +312,11 @@ jobs:
           curl --fail-with-body http://127.0.0.1:8002/api/products/42
           docker rm -f lab-nginx lab-fpm
           docker run -d --name lab-octane --network host --env-file runtime.env --cpuset-cpus 0,1 --memory 2g --entrypoint php lab-octane artisan octane:start --server=frankenphp --host=127.0.0.1 --port=8003 --workers=2 --max-requests=1000
-          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:8003/api/ping && break; sleep 1; done
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8003/api/ping && break
+            test "$(docker inspect -f '{{.State.Running}}' lab-octane)" = true || exit 1
+            sleep 1
+          done
           curl --fail-with-body http://127.0.0.1:8003/api/products/42
           curl --fail-with-body http://127.0.0.1:8003/api/catalog/featured
       - uses: actions/upload-artifact@v6
