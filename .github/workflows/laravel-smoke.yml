@@ -246,7 +246,7 @@ jobs:
           mkdir -p runtime-evidence
           cat > php-app/Dockerfile.fpm <<'DOCKER'
           FROM php:8.5.13-fpm
-          RUN apt-get update && apt-get install -y --no-install-recommends libpq-dev && docker-php-ext-install pdo_pgsql opcache && pecl install redis && docker-php-ext-enable redis && rm -rf /var/lib/apt/lists/*
+          RUN apt-get update && apt-get install -y --no-install-recommends libpq-dev && docker-php-ext-install pdo_pgsql && pecl install redis && docker-php-ext-enable redis && rm -rf /var/lib/apt/lists/*
           WORKDIR /app
           COPY . /app
           RUN chown -R www-data:www-data storage bootstrap/cache
@@ -254,7 +254,7 @@ jobs:
           DOCKER
           cat > php-app/Dockerfile.octane <<'DOCKER'
           FROM dunglas/frankenphp:php8.5
-          RUN install-php-extensions pdo_pgsql redis opcache
+          RUN install-php-extensions pdo_pgsql redis
           WORKDIR /app
           COPY . /app
           RUN echo 'opcache.enable=1' > /usr/local/etc/php/conf.d/lab.ini
