@@ -159,13 +159,13 @@ jobs:
               products,e:=db.Select[Detail](r,"SELECT products.*,categories.name AS category_name FROM products JOIN categories ON categories.id=products.category_id WHERE products.id=?",id);if e!=nil{return web.Fail(e)};if len(products)==0{return missing()};return web.JSON(products[0])
           }
           func create(r *web.Request)*web.Response{
-              var d struct{Name *string; PriceCents *int `json:"price_cents"`; Stock *int; CategoryID *int `json:"category_id"`}
+              var d struct{Name *string `json:"name"`; PriceCents *int `json:"price_cents"`; Stock *int `json:"stock"`; CategoryID *int `json:"category_id"`}
               if r.JSONInto(&d)!=nil||d.Name==nil||len(*d.Name)<1||len(*d.Name)>100||d.PriceCents==nil||*d.PriceCents<0||*d.PriceCents>100000000||d.Stock==nil||*d.Stock<0||*d.Stock>1000000||d.CategoryID==nil||*d.CategoryID<1||*d.CategoryID>100{return invalid()}
               rows,e:=db.Select[Product](r,"INSERT INTO products(name,price_cents,stock,category_id) VALUES(?,?,?,?) RETURNING *",*d.Name,*d.PriceCents,*d.Stock,*d.CategoryID);if e!=nil{return web.Fail(e)};return web.JSON(rows[0]).WithStatus(201)
           }
           func stock(r *web.Request)*web.Response{
               id,e:=r.PathInt("id");if e!=nil{return missing()}
-              var d struct{Delta *int};if r.JSONInto(&d)!=nil||d.Delta==nil||*d.Delta < -1000000||*d.Delta>1000000{return invalid()}
+              var d struct{Delta *int `json:"delta"`};if r.JSONInto(&d)!=nil||d.Delta==nil||*d.Delta < -1000000||*d.Delta>1000000{return invalid()}
               absent:=errors.New("not found"); bad:=errors.New("invalid input"); var n int
               e=db.Transaction(r,func(ctx context.Context)error{
                   rows,e:=db.Select[Product](ctx,"SELECT * FROM products WHERE id=? FOR UPDATE",id);if e!=nil{return e};if len(rows)==0{return absent}; n=rows[0].Stock+*d.Delta;if n<0||n>1000000{return bad}
