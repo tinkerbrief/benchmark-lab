@@ -1,16 +1,57 @@
 name: Redis vs PostgreSQL job queue benchmark
 
+# Two modes:
+#   smoke - 4 configurations x 3 workloads, 1 repetition, short windows. A fast
+#           gate proving the harness terminates, that every engine can be
+#           enqueued to and drained, and that the artifact is collected. The
+#           full matrix is never started unless this passes.
+#   full  - 4 configurations x 3 workloads x 3 repetitions = 36 unique cells.
+#
+# Pushing to the benchmark path re-runs the smoke gate automatically.
+#
+# All paths are relative to the repository root so there is exactly one
+# results/ directory in play.
+
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'smoke (fast gate) or full (36-cell matrix)'
+        required: true
+        default: smoke
+        type: choice
+        options:
+          - smoke
+          - full
+      warmup_sec:
+        description: 'warm-up seconds per cell (discarded)'
+        required: false
+        default: '10'
+      duration_sec:
+        description: 'measured seconds per cell'
+        required: false
+        default: '20'
+      seed_count:
+        description: 'jobs pre-seeded for the backlog workload'
+        required: false
+        default: '100000'
   push:
     paths:
       - 'benchmarks/redis-vs-postgres-queue/**'
       - '.github/workflows/redis-vs-postgres-queue.yml'
 
+permissions:
+  contents: read
+
+concurrency:
+  group: redis-vs-postgres-queue-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   queue-benchmark:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'full') && 210 || 30 }}
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -20,181 +61,227 @@ jobs:
         with:
           go-version: '1.23.4'
 
+      - name: Resolve run parameters
+        id: params
+        run: |
+          set -euo pipefail
+          MODE="${{ github.event.inputs.mode || 'smoke' }}"
+          if [ "$MODE" = "full" ]; then
+            REPS=3
+            WARM="${{ github.event.inputs.warmup_sec || '10' }}"
+            DUR="${{ github.event.inputs.duration_sec || '20' }}"
+            SEED="${{ github.event.inputs.seed_count || '100000' }}"
+            BACKLOG_CAP=60
+            EXPECT=36
+          else
+            REPS=1
+            WARM=3
+            DUR=8
+            SEED=3000
+            BACKLOG_CAP=20
+            EXPECT=12
+          fi
+          {
+            echo "mode=$MODE"
+            echo "reps=$REPS"
+            echo "warm=$WARM"
+            echo "dur=$DUR"
+            echo "seed=$SEED"
+            echo "backlog_cap=$BACKLOG_CAP"
+            echo "expect=$EXPECT"
+          } >> "$GITHUB_OUTPUT"
+          echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) resolved mode=$MODE reps=$REPS warm=${WARM}s duration=${DUR}s seed=$SEED backlog_cap=${BACKLOG_CAP}s expected_cells=$EXPECT"
+
       - name: Build qbench binary
         working-directory: benchmarks/redis-vs-postgres-queue
         run: |
+          set -euo pipefail
           go mod tidy
+          go vet ./...
           go build -o ../../qbench ./cmd/qbench
+          echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) qbench built"
 
       - name: Collect runner and image metadata
         run: |
-          mkdir -p results/raw results/runner results/stats
+          set -euo pipefail
+          mkdir -p results/raw results/runner results/stats results/logs
           {
-            echo "=== uname ==="
-            uname -a
-            echo "=== lscpu ==="
-            lscpu
-            echo "=== free -m ==="
-            free -m
-            echo "=== df -h ==="
-            df -h
-            echo "=== docker version ==="
-            docker --version
-            echo "=== go version ==="
-            go version
+            echo "=== uname ==="; uname -a
+            echo "=== lscpu ==="; lscpu
+            echo "=== free -m ==="; free -m
+            echo "=== df -h ==="; df -h
+            echo "=== docker version ==="; docker --version
+            echo "=== go version ==="; go version
+            echo "=== cgroup filesystem ==="; stat -fc %T /sys/fs/cgroup
+            echo "=== mode ==="; echo "mode=${{ steps.params.outputs.mode }} reps=${{ steps.params.outputs.reps }}"
           } > results/runner/environment.txt
           docker pull redis:7.4.2-alpine
           docker pull postgres:17.2-alpine
-          docker image inspect redis:7.4.2-alpine postgres:17.2-alpine --format '{{.RepoTags}} {{.Id}} {{.RepoDigests}}' > results/runner/image-digests.txt
+          docker image inspect redis:7.4.2-alpine postgres:17.2-alpine \
+            --format '{{.RepoTags}} {{.Id}} {{.RepoDigests}}' > results/runner/image-digests.txt
+          echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) metadata captured"
 
-      - name: Run rotated 3-repetition benchmark matrix
+      - name: Run benchmark matrix
+        env:
+          REPS: ${{ steps.params.outputs.reps }}
+          WARM: ${{ steps.params.outputs.warm }}
+          DUR: ${{ steps.params.outputs.dur }}
+          SEED: ${{ steps.params.outputs.seed }}
+          BACKLOG_CAP: ${{ steps.params.outputs.backlog_cap }}
+          SAMPLER: benchmarks/redis-vs-postgres-queue/scripts/cgroup_sampler.sh
         run: |
-          set -euo pipefail
+          set -uo pipefail
 
-          run_config() {
-            local rep="$1"
-            local cfg="$2"
-            local engine=""
-            local sync_mode=""
-            local dsn=""
+          say() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 
+          ENGINE=""; SYNC=""; DSN=""
+          start_engine() {
+            local cfg="$1" fs sc
             docker rm -f bench-engine >/dev/null 2>&1 || true
-
             case "$cfg" in
-              redis-everysec)
-                engine="redis"
-                sync_mode="everysec"
-                dsn="127.0.0.1:6379"
-                docker run -d --name bench-engine \
-                  --cpuset-cpus="0-1" --memory="2g" \
-                  -p 6379:6379 \
-                  redis:7.4.2-alpine \
-                  redis-server --appendonly yes --appendfsync everysec --save ""
-                for i in $(seq 1 30); do
-                  if docker exec bench-engine redis-cli ping | grep -q PONG; then break; fi
+              redis-everysec|redis-always)
+                fs="everysec"
+                if [ "$cfg" = "redis-always" ]; then fs="always"; fi
+                docker run -d --name bench-engine --cpuset-cpus="0-1" --memory="2g" \
+                  -p 6379:6379 redis:7.4.2-alpine \
+                  redis-server --appendonly yes --appendfsync "$fs" --save "" >/dev/null
+                for _ in $(seq 1 30); do
+                  docker exec bench-engine redis-cli ping 2>/dev/null | grep -q PONG && break
                   sleep 1
                 done
+                ENGINE="redis"; SYNC="$fs"; DSN="127.0.0.1:6379"
                 ;;
-              redis-always)
-                engine="redis"
-                sync_mode="always"
-                dsn="127.0.0.1:6379"
-                docker run -d --name bench-engine \
-                  --cpuset-cpus="0-1" --memory="2g" \
-                  -p 6379:6379 \
-                  redis:7.4.2-alpine \
-                  redis-server --appendonly yes --appendfsync always --save ""
-                for i in $(seq 1 30); do
-                  if docker exec bench-engine redis-cli ping | grep -q PONG; then break; fi
-                  sleep 1
-                done
-                ;;
-              pg-sync-on)
-                engine="postgres"
-                sync_mode="on"
-                dsn="postgres://bench:bench@127.0.0.1:5432/bench?sslmode=disable"
-                docker run -d --name bench-engine \
-                  --cpuset-cpus="0-1" --memory="2g" \
+              pg-sync-on|pg-sync-off)
+                sc="on"
+                if [ "$cfg" = "pg-sync-off" ]; then sc="off"; fi
+                docker run -d --name bench-engine --cpuset-cpus="0-1" --memory="2g" \
                   -e POSTGRES_USER=bench -e POSTGRES_PASSWORD=bench -e POSTGRES_DB=bench \
-                  -p 5432:5432 \
-                  postgres:17.2-alpine
-                for i in $(seq 1 30); do
-                  if docker exec bench-engine pg_isready -U bench -d bench >/dev/null 2>&1; then break; fi
+                  -p 5432:5432 postgres:17.2-alpine >/dev/null
+                for _ in $(seq 1 60); do
+                  docker exec bench-engine pg_isready -U bench -d bench >/dev/null 2>&1 && break
                   sleep 1
                 done
-                ;;
-              pg-sync-off)
-                engine="postgres"
-                sync_mode="off"
-                dsn="postgres://bench:bench@127.0.0.1:5432/bench?sslmode=disable"
-                docker run -d --name bench-engine \
-                  --cpuset-cpus="0-1" --memory="2g" \
-                  -e POSTGRES_USER=bench -e POSTGRES_PASSWORD=bench -e POSTGRES_DB=bench \
-                  -p 5432:5432 \
-                  postgres:17.2-alpine
-                for i in $(seq 1 30); do
-                  if docker exec bench-engine pg_isready -U bench -d bench >/dev/null 2>&1; then break; fi
-                  sleep 1
-                done
+                ENGINE="postgres"; SYNC="$sc"
+                DSN="postgres://bench:bench@127.0.0.1:5432/bench?sslmode=disable"
                 ;;
             esac
-
-            echo "=== Rep $rep | $cfg | steady ==="
-            taskset -c 2,3 ./qbench \
-              --engine "$engine" --dsn "$dsn" --sync-mode "$sync_mode" \
-              --workload steady --producers 16 --workers 16 \
-              --warmup-sec 10 --duration-sec 20 \
-              --out-json "results/raw/rep${rep}_${cfg}_steady.json"
-
-            echo "=== Rep $rep | $cfg | contention ==="
-            taskset -c 2,3 ./qbench \
-              --engine "$engine" --dsn "$dsn" --sync-mode "$sync_mode" \
-              --workload contention --producers 4 --workers 32 \
-              --warmup-sec 10 --duration-sec 20 \
-              --out-json "results/raw/rep${rep}_${cfg}_contention.json"
-
-            echo "=== Rep $rep | $cfg | backlog ==="
-            taskset -c 2,3 ./qbench \
-              --engine "$engine" --dsn "$dsn" --sync-mode "$sync_mode" \
-              --workload backlog --producers 0 --workers 16 --seed-count 100000 \
-              --warmup-sec 0 --duration-sec 20 \
-              --out-json "results/raw/rep${rep}_${cfg}_backlog.json"
-
-            docker stats --no-stream bench-engine > "results/stats/rep${rep}_${cfg}_docker_stats.txt" || true
-            docker rm -f -v bench-engine >/dev/null 2>&1 || true
           }
 
-          # Rotated order across 3 repetitions
-          for cfg in redis-everysec redis-always pg-sync-on pg-sync-off; do
-            run_config 1 "$cfg"
+          run_cell() {
+            local rep="$1" cfg="$2" workload="$3"
+            local tag="rep${rep}_${cfg}_${workload}"
+            local producers workers seed warm dur hard_timeout rc sampler_pid
+
+            case "$workload" in
+              steady)     producers=16; workers=16; seed=0;     warm="$WARM"; dur="$DUR" ;;
+              contention) producers=4;  workers=32; seed=0;     warm="$WARM"; dur="$DUR" ;;
+              backlog)    producers=0;  workers=16; seed="$SEED"; warm=0;     dur="$BACKLOG_CAP" ;;
+            esac
+
+            say "START $tag producers=$producers workers=$workers seed=$seed warm=${warm}s dur=${dur}s"
+            start_engine "$cfg"
+            say "engine ready: $ENGINE sync=$SYNC"
+
+            # Hard per-invocation ceiling so no single cell can eat the job.
+            hard_timeout=$(( warm + dur + 300 ))
+
+            "$SAMPLER" bench-engine "results/stats/${tag}_cgroup.csv" "$(( dur + 10 ))" 1 &
+            sampler_pid=$!
+
+            set +e
+            timeout --signal=TERM --kill-after=15s "$hard_timeout" ./qbench \
+              --engine "$ENGINE" --dsn "$DSN" --sync-mode "$SYNC" \
+              --workload "$workload" --producers "$producers" --workers "$workers" \
+              --seed-count "$seed" --warmup-sec "$warm" --duration-sec "$dur" \
+              --consumer-prefix "qbench-${tag}" \
+              --git-sha "${GITHUB_SHA:-unknown}" --runner "${RUNNER_NAME:-unknown}" \
+              --out-json "results/raw/${tag}.json" \
+              > "results/logs/${tag}.stdout" 2> "results/logs/${tag}.stderr"
+            rc=$?
+            set -e
+
+            kill "$sampler_pid" 2>/dev/null || true
+            wait "$sampler_pid" 2>/dev/null || true
+
+            docker stats --no-stream bench-engine > "results/stats/${tag}_docker_stats.txt" 2>&1 || true
+            docker inspect bench-engine --format '{{json .State}}' > "results/stats/${tag}_engine_state.json" 2>&1 || true
+            docker rm -f -v bench-engine >/dev/null 2>&1 || true
+
+            if [ "$rc" -eq 0 ]; then
+              say "OK    $tag exit=0 hard_timeout=${hard_timeout}s"
+            else
+              say "FAIL  $tag exit=$rc hard_timeout=${hard_timeout}s"
+              echo "$tag rc=$rc engine=$ENGINE sync=$SYNC workload=$workload" >> results/failed_cells.txt
+            fi
+            return 0
+          }
+
+          : > results/failed_cells.txt
+          say "mode=${{ steps.params.outputs.mode }} starting matrix: 4 configs x 3 workloads x $REPS rep(s)"
+
+          for rep in $(seq 1 "$REPS"); do
+            # Rotated configuration order so runner warm-up or drift does not
+            # systematically favour one configuration.
+            case "$rep" in
+              1) ORDER="redis-everysec redis-always pg-sync-on pg-sync-off" ;;
+              2) ORDER="pg-sync-on pg-sync-off redis-everysec redis-always" ;;
+              *) ORDER="pg-sync-off redis-always pg-sync-on redis-everysec" ;;
+            esac
+            say "repetition $rep order: $ORDER"
+            for cfg in $ORDER; do
+              for workload in steady contention backlog; do
+                run_cell "$rep" "$cfg" "$workload"
+              done
+            done
           done
 
-          for cfg in pg-sync-on pg-sync-off redis-everysec redis-always; do
-            run_config 2 "$cfg"
-          done
+          say "matrix finished; failed cells recorded: $(wc -l < results/failed_cells.txt)"
+          # Never fail here: aggregation, validation and artifact upload must
+          # still run so partial evidence survives a bad cell.
+          exit 0
 
-          for cfg in pg-sync-off redis-always pg-sync-on redis-everysec; do
-            run_config 3 "$cfg"
-          done
-
-      - name: Aggregate raw JSONs into CSV
+      - name: Aggregate raw reports into CSV
+        if: always()
         run: |
-          python3 - <<'EOF'
-          import csv, glob, json, os, re
+          set -uo pipefail
+          echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) aggregating raw reports"
+          python3 benchmarks/redis-vs-postgres-queue/scripts/aggregate_results.py \
+            --raw-dir results/raw --out results/runs_measured.csv
+          ls results/raw | wc -l
 
-          files = sorted(glob.glob("results/raw/*.json"))
-          rows = []
-          for path in files:
-              m = re.match(r"rep(\d+)_(.+?)_(steady|contention|backlog)\.json$", os.path.basename(path))
-              rep = int(m.group(1))
-              cfg = m.group(2)
-              with open(path) as f:
-                  d = json.load(f)
-              d["rep"] = rep
-              d["config"] = cfg
-              rows.append(d)
+      - name: Validate the measurement matrix
+        if: always()
+        run: |
+          set -uo pipefail
+          echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) validating matrix"
+          python3 benchmarks/redis-vs-postgres-queue/scripts/validate_matrix.py \
+            --raw-dir results/raw \
+            --expect "${{ steps.params.outputs.expect }}" \
+            --reps "${{ steps.params.outputs.reps }}" \
+            --out results/matrix_validation.json
+          rc=$?
+          echo "$rc" > results/validation_status.txt
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::measurement matrix failed validation; results are not accepted as evidence"
+          fi
+          exit $rc
 
-          fieldnames = [
-              "rep", "config", "engine", "sync_mode", "workload",
-              "producers", "workers", "seed_count", "seed_elapsed_sec",
-              "warmup_sec", "duration_sec", "actual_elapsed_sec",
-              "enqueue_ok", "enqueue_err", "enqueue_rps",
-              "enqueue_p50_ms", "enqueue_p95_ms", "enqueue_p99_ms", "enqueue_max_ms",
-              "dequeue_ok", "dequeue_err", "dequeue_empty", "dequeue_rps",
-              "dequeue_p50_ms", "dequeue_p95_ms", "dequeue_p99_ms", "dequeue_max_ms",
-              "total_ops_ok", "total_ops_err", "total_rps", "parity_ok", "timestamp"
-          ]
-          with open("results/runs_measured.csv", "w", newline="") as f:
-              w = csv.DictWriter(f, fieldnames=fieldnames)
-              w.writeheader()
-              for r in rows:
-                  w.writerow({k: r.get(k) for k in fieldnames})
-          print(f"Wrote {len(rows)} rows to results/runs_measured.csv")
-          EOF
+      - name: Report cell failures
+        if: always()
+        run: |
+          set -uo pipefail
+          if [ -s results/failed_cells.txt ]; then
+            echo "::error::one or more benchmark cells failed"
+            cat results/failed_cells.txt
+            exit 1
+          fi
+          echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) no cell failures recorded"
 
       - name: Upload benchmark evidence
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: redis-vs-postgres-queue-evidence
           path: results/
           retention-days: 90
+          if-no-files-found: warn

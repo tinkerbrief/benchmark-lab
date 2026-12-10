@@ -3,33 +3,110 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
-	"log"
-	"math"
 	"os"
+	"os/signal"
 	"sort"
 	"sync"
-	"sync/atomic"
+	"syscall"
 	"time"
-
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/redis/go-redis/v9"
 )
 
+// harnessVersion identifies the corrected harness. Runs produced before this
+// version (see evidence/failed-run-48536419367) must not be mixed with runs
+// produced by it.
+const harnessVersion = "2.0.0"
+
+// ---------------------------------------------------------------------------
+// Logging
+// ---------------------------------------------------------------------------
+
+type TimelineEntry struct {
+	At     string `json:"at"`
+	Phase  string `json:"phase"`
+	Event  string `json:"event"`
+	Detail string `json:"detail,omitempty"`
+}
+
+type logger struct {
+	mu sync.Mutex
+	tl []TimelineEntry
+}
+
+func (l *logger) Log(phase, format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	now := time.Now().UTC()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	fmt.Fprintf(os.Stderr, "%s [%s] %s\n", now.Format("2006-01-02T15:04:05.000Z"), phase, msg)
+	l.tl = append(l.tl, TimelineEntry{
+		At:    now.Format(time.RFC3339Nano),
+		Phase: phase,
+		Event: msg,
+	})
+}
+
+func (l *logger) Snapshot() []TimelineEntry {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]TimelineEntry, len(l.tl))
+	copy(out, l.tl)
+	return out
+}
+
+// ---------------------------------------------------------------------------
+// Report shapes
+// ---------------------------------------------------------------------------
+
+// Reconcile compares what the harness observed with what the engine itself
+// reports, so "the benchmark finished" is never taken on the client's word.
+type Reconcile struct {
+	Workload        string `json:"workload"`
+	SeedRequested   int64  `json:"seed_requested"`
+	SeededReady     int64  `json:"seeded_ready_after_seed"`
+	Processed       int64  `json:"processed_observed"`
+	EngineProcessed int64  `json:"engine_processed"`
+	EngineReadyLeft int64  `json:"engine_ready_left"`
+	EngineClaimed   int64  `json:"engine_claimed_left"`
+	EngineRetained  int64  `json:"engine_retained"`
+	Reconciled      bool   `json:"reconciled"`
+	Drained         bool   `json:"drained"`
+	Note            string `json:"note,omitempty"`
+}
+
+type WarmupDigest struct {
+	ElapsedSec float64 `json:"elapsed_sec"`
+	EnqueueOK  int64   `json:"enqueue_ok"`
+	DequeueOK  int64   `json:"dequeue_ok"`
+	Errors     int64   `json:"errors"`
+	Discarded  bool    `json:"discarded"`
+}
+
 type Summary struct {
-	Engine           string  `json:"engine"`
-	SyncMode         string  `json:"sync_mode"`
-	Workload         string  `json:"workload"`
-	Producers        int     `json:"producers"`
-	Workers          int     `json:"workers"`
-	SeedCount        int     `json:"seed_count"`
+	HarnessVersion string `json:"harness_version"`
+	GitSHA         string `json:"git_sha"`
+	Runner         string `json:"runner"`
+	Status         string `json:"status"`
+	Error          string `json:"error,omitempty"`
+
+	Engine   string `json:"engine"`
+	SyncMode string `json:"sync_mode"`
+	Workload string `json:"workload"`
+
+	Producers   int `json:"producers"`
+	Workers     int `json:"workers"`
+	SeedCount   int `json:"seed_count"`
+	WarmupSec   int `json:"warmup_sec"`
+	DurationSec int `json:"duration_sec"`
+
 	SeedElapsedSec   float64 `json:"seed_elapsed_sec"`
-	WarmupSec        int     `json:"warmup_sec"`
-	DurationSec      int     `json:"duration_sec"`
 	ActualElapsedSec float64 `json:"actual_elapsed_sec"`
+	StopReason       string  `json:"stop_reason"`
+	ShutdownBounded  bool    `json:"shutdown_bounded"`
+	ShutdownWaitMs   float64 `json:"shutdown_wait_ms"`
+	OpTimeouts       int64   `json:"op_timeouts"`
+	GoroutinesAfter  int     `json:"goroutines_after"`
 
 	EnqueueOK    int64   `json:"enqueue_ok"`
 	EnqueueErr   int64   `json:"enqueue_err"`
@@ -53,440 +130,363 @@ type Summary struct {
 	TotalRPS    float64 `json:"total_rps"`
 	ParityOK    bool    `json:"parity_ok"`
 	Timestamp   string  `json:"timestamp"`
+
+	Parity    ParityReport    `json:"parity"`
+	Reconcile *Reconcile      `json:"backlog_reconcile,omitempty"`
+	Warmup    *WarmupDigest   `json:"warmup,omitempty"`
+	Timeline  []TimelineEntry `json:"timeline"`
 }
 
-type QueueBackend interface {
-	Reset(ctx context.Context) error
-	Enqueue(ctx context.Context, payload string) error
-	SeedBatch(ctx context.Context, count int) error
-	DequeueAndAck(ctx context.Context) (string, bool, error)
-	Close()
-}
+// ---------------------------------------------------------------------------
+// main
+// ---------------------------------------------------------------------------
 
-// --- Redis Streams Backend ---
+func main() { os.Exit(realMain()) }
 
-type RedisBackend struct {
-	client *redis.Client
-	stream string
-	group  string
-}
-
-func NewRedisBackend(addr string) *RedisBackend {
-	rdb := redis.NewClient(&redis.Options{
-		Addr:         addr,
-		PoolSize:     64,
-		MinIdleConns: 16,
-		ReadTimeout:  10 * time.Second,
-		WriteTimeout: 10 * time.Second,
-	})
-	return &RedisBackend{
-		client: rdb,
-		stream: "bench:jobs",
-		group:  "bench:workers",
-	}
-}
-
-func (r *RedisBackend) Reset(ctx context.Context) error {
-	if err := r.client.FlushDB(ctx).Err(); err != nil {
-		return err
-	}
-	return r.client.XGroupCreateMkStream(ctx, r.stream, r.group, "0").Err()
-}
-
-func (r *RedisBackend) Enqueue(ctx context.Context, payload string) error {
-	return r.client.XAdd(ctx, &redis.XAddArgs{
-		Stream: r.stream,
-		Values: map[string]any{"payload": payload},
-	}).Err()
-}
-
-func (r *RedisBackend) SeedBatch(ctx context.Context, count int) error {
-	const batchSize = 1000
-	for i := 0; i < count; i += batchSize {
-		end := i + batchSize
-		if end > count {
-			end = count
-		}
-		pipe := r.client.Pipeline()
-		for j := i; j < end; j++ {
-			pipe.XAdd(ctx, &redis.XAddArgs{
-				Stream: r.stream,
-				Values: map[string]any{"payload": makePayload(j)},
-			})
-		}
-		if _, err := pipe.Exec(ctx); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (r *RedisBackend) DequeueAndAck(ctx context.Context) (string, bool, error) {
-	streams, err := r.client.XReadGroup(ctx, &redis.XReadGroupArgs{
-		Group:    r.group,
-		Consumer: "worker",
-		Streams:  []string{r.stream, ">"},
-		Count:    1,
-		Block:    0,
-		NoAck:    false,
-	}).Result()
-	if err != nil {
-		if errors.Is(err, redis.Nil) {
-			return "", false, nil
-		}
-		return "", false, err
-	}
-	if len(streams) == 0 || len(streams[0].Messages) == 0 {
-		return "", false, nil
-	}
-	msg := streams[0].Messages[0]
-	payload, _ := msg.Values["payload"].(string)
-	if err := r.client.XAck(ctx, r.stream, r.group, msg.ID).Err(); err != nil {
-		return "", false, err
-	}
-	return payload, true, nil
-}
-
-func (r *RedisBackend) Close() {
-	_ = r.client.Close()
-}
-
-// --- PostgreSQL SKIP LOCKED Backend ---
-
-type PostgresBackend struct {
-	pool *pgxpool.Pool
-}
-
-func NewPostgresBackend(ctx context.Context, dsn string, syncMode string) (*PostgresBackend, error) {
-	cfg, err := pgxpool.ParseConfig(dsn)
-	if err != nil {
-		return nil, err
-	}
-	cfg.MaxConns = 64
-	cfg.MinConns = 16
-	cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
-		if syncMode == "off" {
-			_, err := conn.Exec(ctx, "SET synchronous_commit = off")
-			return err
-		}
-		_, err := conn.Exec(ctx, "SET synchronous_commit = on")
-		return err
-	}
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		return nil, err
-	}
-	if err := pool.Ping(ctx); err != nil {
-		pool.Close()
-		return nil, err
-	}
-	return &PostgresBackend{pool: pool}, nil
-}
-
-func (p *PostgresBackend) Reset(ctx context.Context) error {
-	_, err := p.pool.Exec(ctx, `
-		CREATE TABLE IF NOT EXISTS jobs (
-			id BIGSERIAL PRIMARY KEY,
-			status TEXT NOT NULL DEFAULT 'pending',
-			payload TEXT NOT NULL,
-			created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-		);
-		CREATE INDEX IF NOT EXISTS idx_jobs_pending ON jobs (id) WHERE status = 'pending';
-		TRUNCATE TABLE jobs RESTART IDENTITY;
-	`)
-	return err
-}
-
-func (p *PostgresBackend) Enqueue(ctx context.Context, payload string) error {
-	_, err := p.pool.Exec(ctx, `INSERT INTO jobs (status, payload) VALUES ('pending', $1)`, payload)
-	return err
-}
-
-func (p *PostgresBackend) SeedBatch(ctx context.Context, count int) error {
-	rows := make([][]any, 0, count)
-	for i := 0; i < count; i++ {
-		rows = append(rows, []any{"pending", makePayload(i)})
-	}
-	_, err := p.pool.CopyFrom(
-		ctx,
-		pgx.Identifier{"jobs"},
-		[]string{"status", "payload"},
-		pgx.CopyFromRows(rows),
-	)
-	if err != nil {
-		return err
-	}
-	_, err = p.pool.Exec(ctx, `ANALYZE jobs`)
-	return err
-}
-
-const pgDequeueSQL = `
-WITH next_job AS (
-	SELECT id
-	FROM jobs
-	WHERE status = 'pending'
-	ORDER BY id
-	LIMIT 1
-	FOR UPDATE SKIP LOCKED
-)
-UPDATE jobs
-SET status = 'done'
-FROM next_job
-WHERE jobs.id = next_job.id
-RETURNING jobs.payload;
-`
-
-func (p *PostgresBackend) DequeueAndAck(ctx context.Context) (string, bool, error) {
-	var payload string
-	err := p.pool.QueryRow(ctx, pgDequeueSQL).Scan(&payload)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return "", false, nil
-		}
-		return "", false, err
-	}
-	return payload, true, nil
-}
-
-func (p *PostgresBackend) Close() {
-	p.pool.Close()
-}
-
-func makePayload(seq int) string {
-	return fmt.Sprintf(`{"job_id":%d,"type":"email_receipt","priority":1,"pad":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}`, seq)
-}
-
-func verifyParity(ctx context.Context, b QueueBackend) error {
-	if err := b.Reset(ctx); err != nil {
-		return fmt.Errorf("reset failed: %w", err)
-	}
-	testPayload := `{"parity":"check-1"}`
-	if err := b.Enqueue(ctx, testPayload); err != nil {
-		return fmt.Errorf("parity enqueue failed: %w", err)
-	}
-	got, ok, err := b.DequeueAndAck(ctx)
-	if err != nil || !ok || got != testPayload {
-		return fmt.Errorf("parity dequeue mismatch: ok=%v got=%q err=%v", ok, got, err)
-	}
-	_, ok2, err2 := b.DequeueAndAck(ctx)
-	if err2 != nil || ok2 {
-		return fmt.Errorf("parity empty-check failed: ok=%v err=%v", ok2, err2)
-	}
-	return b.Reset(ctx)
-}
-
-func percentile(sorted []float64, p float64) float64 {
-	n := len(sorted)
-	if n == 0 {
-		return 0
-	}
-	idx := int(math.Ceil((p/100.0)*float64(n))) - 1
-	if idx < 0 {
-		idx = 0
-	}
-	if idx >= n {
-		idx = n - 1
-	}
-	return math.Round(sorted[idx]*1000) / 1000
-}
-
-func runPhase(ctx context.Context, b QueueBackend, producers, workers int, dur time.Duration, stopWhenEmpty bool) (
-	enqOK, enqErr int64, enqLat []float64,
-	deqOK, deqErr, deqEmpty int64, deqLat []float64,
-	elapsed time.Duration,
-) {
-	phaseCtx, cancel := context.WithTimeout(ctx, dur)
-	defer cancel()
-
-	var wg sync.WaitGroup
-	var muEnq, muDeq sync.Mutex
-	var seqCounter atomic.Int64
-	var emptyStreak atomic.Int64
-
-	start := time.Now()
-
-	for p := 0; p < producers; p++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			localLat := make([]float64, 0, 4096)
-			for {
-				if phaseCtx.Err() != nil {
-					break
-				}
-				id := int(seqCounter.Add(1))
-				t0 := time.Now()
-				err := b.Enqueue(phaseCtx, makePayload(id))
-				ms := float64(time.Since(t0).Microseconds()) / 1000.0
-				if err != nil {
-					if phaseCtx.Err() != nil {
-						break
-					}
-					atomic.AddInt64(&enqErr, 1)
-				} else {
-					atomic.AddInt64(&enqOK, 1)
-					localLat = append(localLat, ms)
-				}
-			}
-			muEnq.Lock()
-			enqLat = append(enqLat, localLat...)
-			muEnq.Unlock()
-		}()
-	}
-
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			localLat := make([]float64, 0, 4096)
-			for {
-				if phaseCtx.Err() != nil {
-					break
-				}
-				t0 := time.Now()
-				_, ok, err := b.DequeueAndAck(phaseCtx)
-				ms := float64(time.Since(t0).Microseconds()) / 1000.0
-				if err != nil {
-					if phaseCtx.Err() != nil {
-						break
-					}
-					atomic.AddInt64(&deqErr, 1)
-					continue
-				}
-				if !ok {
-					atomic.AddInt64(&deqEmpty, 1)
-					if stopWhenEmpty {
-						if emptyStreak.Add(1) >= int64(workers*2) {
-							cancel()
-							break
-						}
-					}
-					time.Sleep(1 * time.Millisecond)
-					continue
-				}
-				emptyStreak.Store(0)
-				atomic.AddInt64(&deqOK, 1)
-				localLat = append(localLat, ms)
-			}
-			muDeq.Lock()
-			deqLat = append(deqLat, localLat...)
-			muDeq.Unlock()
-		}()
-	}
-
-	wg.Wait()
-	elapsed = time.Since(start)
-	return
-}
-
-func main() {
+func realMain() int {
 	engine := flag.String("engine", "redis", "redis or postgres")
 	dsn := flag.String("dsn", "127.0.0.1:6379", "Redis addr or Postgres DSN")
 	syncMode := flag.String("sync-mode", "everysec", "everysec|always for redis; on|off for postgres")
 	workload := flag.String("workload", "steady", "steady|contention|backlog")
+	mode := flag.String("mode", "bench", "bench|parity")
 	producers := flag.Int("producers", 16, "concurrent producers")
 	workers := flag.Int("workers", 16, "concurrent workers")
 	seedCount := flag.Int("seed-count", 0, "pre-seed jobs for backlog")
-	warmupSec := flag.Int("warmup-sec", 10, "warmup seconds")
+	warmupSec := flag.Int("warmup-sec", 10, "warmup seconds (discarded)")
 	durationSec := flag.Int("duration-sec", 20, "measured seconds")
 	outJSON := flag.String("out-json", "", "output JSON path")
+
+	initTimeoutSec := flag.Int("init-timeout-sec", 30, "bound for connecting to the engine")
+	parityTimeoutSec := flag.Int("parity-timeout-sec", 120, "bound for each parity check")
+	resetTimeoutSec := flag.Int("reset-timeout-sec", 120, "bound for a queue reset")
+	seedTimeoutSec := flag.Int("seed-timeout-sec", 600, "bound for seeding")
+	opTimeoutSec := flag.Int("op-timeout-sec", 10, "bound for a single enqueue/dequeue operation")
+	shutdownTimeoutSec := flag.Int("shutdown-timeout-sec", 20, "bound for workers to stop after a phase")
+	emptyBackoffMs := flag.Int("empty-backoff-ms", 1, "sleep after an empty dequeue")
+	consumerPrefix := flag.String("consumer-prefix", "qbench", "per-worker Redis consumer name prefix")
+	gitSHA := flag.String("git-sha", "", "commit under test")
+	runner := flag.String("runner", "", "runner label")
 	flag.Parse()
 
-	ctx := context.Background()
-	var backend QueueBackend
-	var err error
+	lg := &logger{}
+	sum := Summary{
+		HarnessVersion: harnessVersion,
+		GitSHA:         *gitSHA,
+		Runner:         *runner,
+		Engine:         *engine,
+		SyncMode:       *syncMode,
+		Workload:       *workload,
+		Producers:      *producers,
+		Workers:        *workers,
+		SeedCount:      *seedCount,
+		WarmupSec:      *warmupSec,
+		DurationSec:    *durationSec,
+		Timestamp:      time.Now().UTC().Format(time.RFC3339),
+	}
 
-	switch *engine {
-	case "redis":
-		backend = NewRedisBackend(*dsn)
-	case "postgres":
-		backend, err = NewPostgresBackend(ctx, *dsn, *syncMode)
+	// The report is written on every exit path, including a signal-triggered
+	// one, so a killed run still leaves usable partial evidence behind.
+	defer func() {
+		if sum.Status == "" {
+			if sum.TotalOpsErr > 0 {
+				sum.Status = "ok_with_errors"
+			} else {
+				sum.Status = "ok"
+			}
+		}
+		sum.Timeline = lg.Snapshot()
+		data, err := json.MarshalIndent(sum, "", "  ")
 		if err != nil {
-			log.Fatalf("postgres init: %v", err)
+			fmt.Fprintf(os.Stderr, "marshal summary: %v\n", err)
+			return
 		}
-	default:
-		log.Fatalf("unknown engine: %s", *engine)
-	}
-	defer backend.Close()
+		if *outJSON != "" {
+			if err := os.WriteFile(*outJSON, data, 0o644); err != nil {
+				fmt.Fprintf(os.Stderr, "write %s: %v\n", *outJSON, err)
+			}
+		}
+		fmt.Println(string(data))
+	}()
 
-	if err := verifyParity(ctx, backend); err != nil {
-		log.Fatalf("parity check failed: %v", err)
+	rootCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	lg.Log("init", "harness=%s engine=%s sync=%s workload=%s sha=%s",
+		harnessVersion, *engine, *syncMode, *workload, *gitSHA)
+
+	be, err := NewBackend(rootCtx, *engine, *dsn, *syncMode, sec(*initTimeoutSec))
+	if err != nil {
+		sum.Status = "error"
+		sum.Error = "backend init: " + err.Error()
+		lg.Log("init", "FAILED: %v", err)
+		return 1
+	}
+	defer be.Close()
+	lg.Log("init", "connected to %s", be.Kind())
+
+	// Parity runs before any measurement, on every invocation, so a run can
+	// never publish numbers produced by a queue implementation that is broken
+	// in a way the load generator would hide.
+	parity := runParitySuite(rootCtx, be, *syncMode, *consumerPrefix, sec(*parityTimeoutSec))
+	sum.Parity = parity
+	lg.Log("parity", "suite %s in %.3fs", passWord(parity.Passed), parity.ElapsedSec)
+	for _, c := range parity.Checks {
+		lg.Log("parity", "[%s] %s :: %s", markWord(c.Passed), c.Name, c.Detail)
+	}
+	for _, n := range parity.Notes {
+		lg.Log("parity", "note: %s", n)
+	}
+	if !parity.Passed {
+		sum.ParityOK = false
+		sum.Status = "parity_failed"
+		sum.Error = "functional parity suite failed; refusing to measure"
+		lg.Log("parity", "ABORT: %s", sum.Error)
+		return 2
+	}
+	sum.ParityOK = true
+
+	if *mode == "parity" {
+		sum.Status = "ok"
+		lg.Log("parity", "parity-only mode; no measurement performed")
+		return 0
 	}
 
-	var seedElapsed float64
-	if *seedCount > 0 {
+	resetTimeout := sec(*resetTimeoutSec)
+	doReset := func(label string) error {
 		t0 := time.Now()
-		if err := backend.SeedBatch(ctx, *seedCount); err != nil {
-			log.Fatalf("seed failed: %v", err)
+		err := withTimeout(rootCtx, resetTimeout, be.Reset)
+		if err != nil {
+			lg.Log(label, "reset FAILED after %.3fs: %v", time.Since(t0).Seconds(), err)
+			return err
 		}
-		seedElapsed = time.Since(t0).Seconds()
+		lg.Log(label, "reset complete in %.3fs", time.Since(t0).Seconds())
+		return nil
 	}
 
+	if err := doReset("reset"); err != nil {
+		sum.Status = "error"
+		sum.Error = "reset: " + err.Error()
+		return 1
+	}
+
+	// --- seeding ---------------------------------------------------------
+	var seededReady int64
+	if *seedCount > 0 {
+		lg.Log("seed", "seeding %d jobs (bound %s)", *seedCount, sec(*seedTimeoutSec))
+		t0 := time.Now()
+		err := withTimeout(rootCtx, sec(*seedTimeoutSec), func(c context.Context) error {
+			return be.SeedBatch(c, *seedCount)
+		})
+		sum.SeedElapsedSec = round3(time.Since(t0).Seconds())
+		if err != nil {
+			sum.Status = "error"
+			sum.Error = "seed: " + err.Error()
+			lg.Log("seed", "FAILED after %.3fs: %v", sum.SeedElapsedSec, err)
+			return 1
+		}
+		d, derr := depthBounded(rootCtx, be, sec(*initTimeoutSec))
+		if derr != nil {
+			sum.Status = "error"
+			sum.Error = "depth after seed: " + derr.Error()
+			lg.Log("seed", "FAILED to read depth: %v", derr)
+			return 1
+		}
+		seededReady = d.Ready
+		lg.Log("seed", "complete in %.3fs; engine ready=%d retained=%d", sum.SeedElapsedSec, d.Ready, d.Retained)
+		if d.Ready == 0 {
+			sum.Status = "error"
+			sum.Error = "seeding reported success but the engine has no ready jobs"
+			lg.Log("seed", "ABORT: %s", sum.Error)
+			return 1
+		}
+	}
+
+	// --- warm-up (discarded) ---------------------------------------------
 	if *warmupSec > 0 {
-		runPhase(ctx, backend, *producers, *workers, time.Duration(*warmupSec)*time.Second, false)
-		if err := backend.Reset(ctx); err != nil {
-			log.Fatalf("post-warmup reset failed: %v", err)
+		wp, werr := runPhase(rootCtx, be, PhaseConfig{
+			Label:             "warmup",
+			Producers:         *producers,
+			Workers:           *workers,
+			Duration:          sec(*warmupSec),
+			OpTimeout:         sec(*opTimeoutSec),
+			ShutdownTimeout:   sec(*shutdownTimeoutSec),
+			EmptyBackoff:      time.Duration(*emptyBackoffMs) * time.Millisecond,
+			EmptyStreakFactor: 2,
+			ConsumerPrefix:    *consumerPrefix + "-warmup",
+			Logf:              lg.Log,
+		})
+		sum.Warmup = &WarmupDigest{
+			ElapsedSec: wp.ElapsedSec,
+			EnqueueOK:  wp.EnqueueOK,
+			DequeueOK:  wp.DequeueOK,
+			Errors:     wp.EnqueueErr + wp.DequeueErr,
+			Discarded:  true,
+		}
+		if werr != nil {
+			sum.Status = "error"
+			sum.Error = "warmup: " + werr.Error()
+			lg.Log("warmup", "FAILED: %v", werr)
+			return 1
+		}
+		// The warm-up window must not colour the measurement.
+		if err := doReset("reset"); err != nil {
+			sum.Status = "error"
+			sum.Error = "post-warmup reset: " + err.Error()
+			return 1
 		}
 	}
 
-	stopWhenEmpty := *workload == "backlog"
-	enqOK, enqErr, enqLat, deqOK, deqErr, deqEmpty, deqLat, elapsed := runPhase(
-		ctx, backend, *producers, *workers, time.Duration(*durationSec)*time.Second, stopWhenEmpty,
-	)
-
-	sort.Float64s(enqLat)
-	sort.Float64s(deqLat)
-	elSec := elapsed.Seconds()
-
-	var enqMax, deqMax float64
-	if len(enqLat) > 0 {
-		enqMax = math.Round(enqLat[len(enqLat)-1]*1000) / 1000
-	}
-	if len(deqLat) > 0 {
-		deqMax = math.Round(deqLat[len(deqLat)-1]*1000) / 1000
+	// --- measurement ------------------------------------------------------
+	drainTarget := int64(0)
+	if *workload == "backlog" {
+		drainTarget = seededReady
+		lg.Log("measure", "backlog drain target = %d jobs", drainTarget)
 	}
 
-	summary := Summary{
-		Engine:           *engine,
-		SyncMode:         *syncMode,
-		Workload:         *workload,
-		Producers:        *producers,
-		Workers:          *workers,
-		SeedCount:        *seedCount,
-		SeedElapsedSec:   math.Round(seedElapsed*1000) / 1000,
-		WarmupSec:        *warmupSec,
-		DurationSec:      *durationSec,
-		ActualElapsedSec: math.Round(elSec*1000) / 1000,
-		EnqueueOK:        enqOK,
-		EnqueueErr:       enqErr,
-		EnqueueRPS:       math.Round((float64(enqOK)/elSec)*100) / 100,
-		EnqueueP50Ms:     percentile(enqLat, 50),
-		EnqueueP95Ms:     percentile(enqLat, 95),
-		EnqueueP99Ms:     percentile(enqLat, 99),
-		EnqueueMaxMs:     enqMax,
-		DequeueOK:        deqOK,
-		DequeueErr:       deqErr,
-		DequeueEmpty:     deqEmpty,
-		DequeueRPS:       math.Round((float64(deqOK)/elSec)*100) / 100,
-		DequeueP50Ms:     percentile(deqLat, 50),
-		DequeueP95Ms:     percentile(deqLat, 95),
-		DequeueP99Ms:     percentile(deqLat, 99),
-		DequeueMaxMs:     deqMax,
-		TotalOpsOK:       enqOK + deqOK,
-		TotalOpsErr:      enqErr + deqErr,
-		TotalRPS:         math.Round((float64(enqOK+deqOK)/elSec)*100) / 100,
-		ParityOK:         true,
-		Timestamp:        time.Now().UTC().Format(time.RFC3339),
+	mp, merr := runPhase(rootCtx, be, PhaseConfig{
+		Label:             "measure",
+		Producers:         *producers,
+		Workers:           *workers,
+		Duration:          sec(*durationSec),
+		OpTimeout:         sec(*opTimeoutSec),
+		ShutdownTimeout:   sec(*shutdownTimeoutSec),
+		EmptyBackoff:      time.Duration(*emptyBackoffMs) * time.Millisecond,
+		EmptyStreakFactor: 8,
+		ConsumerPrefix:    *consumerPrefix,
+		StopWhenEmpty:     *workload == "backlog",
+		DrainTarget:       drainTarget,
+		Logf:              lg.Log,
+	})
+
+	sum.ActualElapsedSec = mp.ElapsedSec
+	sum.StopReason = mp.StopReason
+	sum.ShutdownBounded = mp.ShutdownOK
+	sum.ShutdownWaitMs = mp.ShutdownWaitMs
+	sum.OpTimeouts = mp.OpTimeouts
+	sum.GoroutinesAfter = mp.Goroutines
+	sum.EnqueueOK, sum.EnqueueErr = mp.EnqueueOK, mp.EnqueueErr
+	sum.DequeueOK, sum.DequeueErr, sum.DequeueEmpty = mp.DequeueOK, mp.DequeueErr, mp.DequeueEmpty
+	sum.TotalOpsOK = mp.EnqueueOK + mp.DequeueOK
+	sum.TotalOpsErr = mp.EnqueueErr + mp.DequeueErr
+
+	elSec := mp.ElapsedSec
+	if elSec <= 0 {
+		elSec = 1e-9
+	}
+	sort.Float64s(mp.EnqueueLat)
+	sort.Float64s(mp.DequeueLat)
+	sum.EnqueueRPS = round2(float64(mp.EnqueueOK) / elSec)
+	sum.DequeueRPS = round2(float64(mp.DequeueOK) / elSec)
+	sum.TotalRPS = round2(float64(sum.TotalOpsOK) / elSec)
+	sum.EnqueueP50Ms = percentile(mp.EnqueueLat, 50)
+	sum.EnqueueP95Ms = percentile(mp.EnqueueLat, 95)
+	sum.EnqueueP99Ms = percentile(mp.EnqueueLat, 99)
+	sum.DequeueP50Ms = percentile(mp.DequeueLat, 50)
+	sum.DequeueP95Ms = percentile(mp.DequeueLat, 95)
+	sum.DequeueP99Ms = percentile(mp.DequeueLat, 99)
+	if n := len(mp.EnqueueLat); n > 0 {
+		sum.EnqueueMaxMs = round3(mp.EnqueueLat[n-1])
+	}
+	if n := len(mp.DequeueLat); n > 0 {
+		sum.DequeueMaxMs = round3(mp.DequeueLat[n-1])
 	}
 
-	data, _ := json.MarshalIndent(summary, "", "  ")
-	fmt.Println(string(data))
-	if *outJSON != "" {
-		if err := os.WriteFile(*outJSON, data, 0644); err != nil {
-			log.Fatalf("write json: %v", err)
+	if merr != nil {
+		sum.Status = "error"
+		sum.Error = merr.Error()
+		lg.Log("measure", "FAILED: %v", merr)
+	}
+
+	// --- reconciliation ---------------------------------------------------
+	d, derr := depthBounded(rootCtx, be, sec(*initTimeoutSec))
+	if derr != nil {
+		lg.Log("reconcile", "depth unavailable: %v", derr)
+		if merr == nil {
+			sum.Status = "error"
+			sum.Error = "depth after measurement: " + derr.Error()
+			return 1
+		}
+	} else {
+		rec := &Reconcile{
+			Workload:        *workload,
+			SeedRequested:   int64(*seedCount),
+			SeededReady:     seededReady,
+			Processed:       mp.DequeueOK,
+			EngineProcessed: d.Processed,
+			EngineReadyLeft: d.Ready,
+			EngineClaimed:   d.Claimed,
+			EngineRetained:  d.Retained,
+			Note:            d.Note,
+		}
+		rec.Drained = d.Ready == 0 && d.Claimed == 0
+		if *workload == "backlog" {
+			// Everything that was ready after seeding is either processed or
+			// still outstanding; those two must add up exactly.
+			rec.Reconciled = seededReady == rec.EngineProcessed+rec.EngineReadyLeft+rec.EngineClaimed &&
+				rec.Processed == rec.EngineProcessed
+		} else {
+			// Steady/contention have no seed to reconcile against; report
+			// agreement between the two independent process counts instead.
+			rec.Reconciled = rec.Processed == rec.EngineProcessed
+		}
+		sum.Reconcile = rec
+		lg.Log("reconcile",
+			"workload=%s seeded=%d observed_processed=%d engine_processed=%d ready_left=%d claimed_left=%d retained=%d drained=%v reconciled=%v",
+			*workload, seededReady, rec.Processed, rec.EngineProcessed, rec.EngineReadyLeft,
+			rec.EngineClaimed, rec.EngineRetained, rec.Drained, rec.Reconciled)
+		if *workload == "backlog" && !rec.Reconciled {
+			lg.Log("reconcile", "WARNING: backlog counts do not reconcile")
+			sum.Status = "error"
+			sum.Error = "backlog reconciliation failed"
+			return 1
+		}
+		if *workload == "backlog" && !rec.Drained {
+			lg.Log("reconcile", "WARNING: backlog not fully drained within %ds", *durationSec)
 		}
 	}
-	if summary.TotalOpsErr > 0 {
-		log.Fatalf("errors observed: enq=%d deq=%d", enqErr, deqErr)
+
+	if merr != nil {
+		return 1
 	}
+	lg.Log("done", "measurement complete: total_rps=%.2f deq_rps=%.2f elapsed=%.3fs errors=%d",
+		sum.TotalRPS, sum.DequeueRPS, sum.ActualElapsedSec, sum.TotalOpsErr)
+	return 0
+}
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+func sec(n int) time.Duration { return time.Duration(n) * time.Second }
+
+func round2(f float64) float64 { return float64(int64(f*100+0.5)) / 100 }
+
+func withTimeout(parent context.Context, d time.Duration, fn func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(parent, d)
+	defer cancel()
+	return fn(ctx)
+}
+
+func depthBounded(parent context.Context, b QueueBackend, d time.Duration) (Depth, error) {
+	var out Depth
+	err := withTimeout(parent, d, func(ctx context.Context) error {
+		var e error
+		out, e = b.Depth(ctx)
+		return e
+	})
+	return out, err
+}
+
+func passWord(ok bool) string {
+	if ok {
+		return "PASSED"
+	}
+	return "FAILED"
+}
+
+func markWord(ok bool) string {
+	if ok {
+		return "PASS"
+	}
+	return "FAIL"
 }
