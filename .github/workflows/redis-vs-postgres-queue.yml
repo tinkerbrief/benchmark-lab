@@ -1,0 +1,200 @@
+name: Redis vs PostgreSQL job queue benchmark
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'benchmarks/redis-vs-postgres-queue/**'
+      - '.github/workflows/redis-vs-postgres-queue.yml'
+
+jobs:
+  queue-benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23.4'
+
+      - name: Build qbench binary
+        working-directory: benchmarks/redis-vs-postgres-queue
+        run: |
+          go mod tidy
+          go build -o ../../qbench ./cmd/qbench
+
+      - name: Collect runner and image metadata
+        run: |
+          mkdir -p results/raw results/runner results/stats
+          {
+            echo "=== uname ==="
+            uname -a
+            echo "=== lscpu ==="
+            lscpu
+            echo "=== free -m ==="
+            free -m
+            echo "=== df -h ==="
+            df -h
+            echo "=== docker version ==="
+            docker --version
+            echo "=== go version ==="
+            go version
+          } > results/runner/environment.txt
+          docker pull redis:7.4.2-alpine
+          docker pull postgres:17.2-alpine
+          docker image inspect redis:7.4.2-alpine postgres:17.2-alpine --format '{{.RepoTags}} {{.Id}} {{.RepoDigests}}' > results/runner/image-digests.txt
+
+      - name: Run rotated 3-repetition benchmark matrix
+        run: |
+          set -euo pipefail
+
+          run_config() {
+            local rep="$1"
+            local cfg="$2"
+            local engine=""
+            local sync_mode=""
+            local dsn=""
+
+            docker rm -f bench-engine >/dev/null 2>&1 || true
+
+            case "$cfg" in
+              redis-everysec)
+                engine="redis"
+                sync_mode="everysec"
+                dsn="127.0.0.1:6379"
+                docker run -d --name bench-engine \
+                  --cpuset-cpus="0-1" --memory="2g" \
+                  -p 6379:6379 \
+                  redis:7.4.2-alpine \
+                  redis-server --appendonly yes --appendfsync everysec --save ""
+                for i in $(seq 1 30); do
+                  if docker exec bench-engine redis-cli ping | grep -q PONG; then break; fi
+                  sleep 1
+                done
+                ;;
+              redis-always)
+                engine="redis"
+                sync_mode="always"
+                dsn="127.0.0.1:6379"
+                docker run -d --name bench-engine \
+                  --cpuset-cpus="0-1" --memory="2g" \
+                  -p 6379:6379 \
+                  redis:7.4.2-alpine \
+                  redis-server --appendonly yes --appendfsync always --save ""
+                for i in $(seq 1 30); do
+                  if docker exec bench-engine redis-cli ping | grep -q PONG; then break; fi
+                  sleep 1
+                done
+                ;;
+              pg-sync-on)
+                engine="postgres"
+                sync_mode="on"
+                dsn="postgres://bench:bench@127.0.0.1:5432/bench?sslmode=disable"
+                docker run -d --name bench-engine \
+                  --cpuset-cpus="0-1" --memory="2g" \
+                  -e POSTGRES_USER=bench -e POSTGRES_PASSWORD=bench -e POSTGRES_DB=bench \
+                  -p 5432:5432 \
+                  postgres:17.2-alpine
+                for i in $(seq 1 30); do
+                  if docker exec bench-engine pg_isready -U bench -d bench >/dev/null 2>&1; then break; fi
+                  sleep 1
+                done
+                ;;
+              pg-sync-off)
+                engine="postgres"
+                sync_mode="off"
+                dsn="postgres://bench:bench@127.0.0.1:5432/bench?sslmode=disable"
+                docker run -d --name bench-engine \
+                  --cpuset-cpus="0-1" --memory="2g" \
+                  -e POSTGRES_USER=bench -e POSTGRES_PASSWORD=bench -e POSTGRES_DB=bench \
+                  -p 5432:5432 \
+                  postgres:17.2-alpine
+                for i in $(seq 1 30); do
+                  if docker exec bench-engine pg_isready -U bench -d bench >/dev/null 2>&1; then break; fi
+                  sleep 1
+                done
+                ;;
+            esac
+
+            echo "=== Rep $rep | $cfg | steady ==="
+            taskset -c 2,3 ./qbench \
+              --engine "$engine" --dsn "$dsn" --sync-mode "$sync_mode" \
+              --workload steady --producers 16 --workers 16 \
+              --warmup-sec 10 --duration-sec 20 \
+              --out-json "results/raw/rep${rep}_${cfg}_steady.json"
+
+            echo "=== Rep $rep | $cfg | contention ==="
+            taskset -c 2,3 ./qbench \
+              --engine "$engine" --dsn "$dsn" --sync-mode "$sync_mode" \
+              --workload contention --producers 4 --workers 32 \
+              --warmup-sec 10 --duration-sec 20 \
+              --out-json "results/raw/rep${rep}_${cfg}_contention.json"
+
+            echo "=== Rep $rep | $cfg | backlog ==="
+            taskset -c 2,3 ./qbench \
+              --engine "$engine" --dsn "$dsn" --sync-mode "$sync_mode" \
+              --workload backlog --producers 0 --workers 16 --seed-count 100000 \
+              --warmup-sec 0 --duration-sec 20 \
+              --out-json "results/raw/rep${rep}_${cfg}_backlog.json"
+
+            docker stats --no-stream bench-engine > "results/stats/rep${rep}_${cfg}_docker_stats.txt" || true
+            docker rm -f -v bench-engine >/dev/null 2>&1 || true
+          }
+
+          # Rotated order across 3 repetitions
+          for cfg in redis-everysec redis-always pg-sync-on pg-sync-off; do
+            run_config 1 "$cfg"
+          done
+
+          for cfg in pg-sync-on pg-sync-off redis-everysec redis-always; do
+            run_config 2 "$cfg"
+          done
+
+          for cfg in pg-sync-off redis-always pg-sync-on redis-everysec; do
+            run_config 3 "$cfg"
+          done
+
+      - name: Aggregate raw JSONs into CSV
+        run: |
+          python3 - <<'EOF'
+          import csv, glob, json, os, re
+
+          files = sorted(glob.glob("results/raw/*.json"))
+          rows = []
+          for path in files:
+              m = re.match(r"rep(\d+)_(.+?)_(steady|contention|backlog)\.json$", os.path.basename(path))
+              rep = int(m.group(1))
+              cfg = m.group(2)
+              with open(path) as f:
+                  d = json.load(f)
+              d["rep"] = rep
+              d["config"] = cfg
+              rows.append(d)
+
+          fieldnames = [
+              "rep", "config", "engine", "sync_mode", "workload",
+              "producers", "workers", "seed_count", "seed_elapsed_sec",
+              "warmup_sec", "duration_sec", "actual_elapsed_sec",
+              "enqueue_ok", "enqueue_err", "enqueue_rps",
+              "enqueue_p50_ms", "enqueue_p95_ms", "enqueue_p99_ms", "enqueue_max_ms",
+              "dequeue_ok", "dequeue_err", "dequeue_empty", "dequeue_rps",
+              "dequeue_p50_ms", "dequeue_p95_ms", "dequeue_p99_ms", "dequeue_max_ms",
+              "total_ops_ok", "total_ops_err", "total_rps", "parity_ok", "timestamp"
+          ]
+          with open("results/runs_measured.csv", "w", newline="") as f:
+              w = csv.DictWriter(f, fieldnames=fieldnames)
+              w.writeheader()
+              for r in rows:
+                  w.writerow({k: r.get(k) for k in fieldnames})
+          print(f"Wrote {len(rows)} rows to results/runs_measured.csv")
+          EOF
+
+      - name: Upload benchmark evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: redis-vs-postgres-queue-evidence
+          path: results/
+          retention-days: 90
