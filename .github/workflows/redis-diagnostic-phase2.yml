@@ -1,0 +1,134 @@
+name: Redis Octane diagnostic phase 2
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/redis-diagnostic-phase2.yml']
+permissions:
+  contents: read
+jobs:
+  diagnose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        rep: [1, 2, 3]
+    services:
+      redis:
+        image: redis:7.4.5
+        ports: ['56379:6379']
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5.13'
+          extensions: redis
+          tools: composer:v2
+          coverage: none
+      - name: Build matching Laravel Redis workload
+        run: |
+          set -eux
+          composer create-project laravel/laravel:13.11.0 php-app --no-interaction --no-scripts
+          cd php-app
+          composer require laravel/framework:13.46.0 laravel/octane:2.27.0 predis/predis:^3.0 --no-interaction --no-scripts
+          sed -i '/web: __DIR__/a\        api: __DIR__."/../routes/api.php",' bootstrap/app.php
+          cat > routes/api.php <<'PHP'
+          <?php
+          use Illuminate\Support\Facades\Route;
+          use Illuminate\Support\Facades\Redis;
+          Route::get('/ping', fn()=>response()->json(['ok'=>true]));
+          Route::get('/catalog/featured', function(){
+              if (env('LAB_RECONNECT', false)) { Redis::connection('default')->disconnect(); Redis::purge('default'); }
+              return response()->json(json_decode(Redis::get('featured'),true,512,JSON_THROW_ON_ERROR));
+          });
+          PHP
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('config/database.php')
+          s=p.read_text()
+          i=s.index("'client' => env('REDIS_CLIENT', 'phpredis'),")
+          s=s[:i]+s[i:].replace("'default' => [", "'default' => [\n            'persistent' => env('LAB_REDIS_PERSISTENT', false),", 1)
+          p.write_text(s)
+          PY
+          php -l routes/api.php
+          composer dump-autoload --optimize
+          cat > Dockerfile <<'DOCKER'
+          FROM dunglas/frankenphp:php8.5
+          RUN install-php-extensions pdo_pgsql redis pcntl
+          WORKDIR /app
+          COPY . /app
+          RUN echo 'opcache.enable=1' > /usr/local/etc/php/conf.d/lab.ini
+          DOCKER
+          docker build -t lab-octane .
+      - name: Paired diagnosis on same runner
+        env:
+          REP: ${{ matrix.rep }}
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          chmod 777 results
+          lscpu > results/cpu.txt
+          free -m > results/memory.txt
+          cp php-app/composer.lock results/
+          docker image inspect lab-octane > results/image.json
+          docker run --rm --entrypoint frankenphp lab-octane version > results/frankenphp-version.txt
+          docker run --rm --entrypoint php lab-octane -v > results/php-version.txt
+          docker run --rm --entrypoint php lab-octane --ri redis > results/phpredis-version.txt
+          test "$(nproc)" -ge 4
+          RID=$(docker ps -q --filter ancestor=redis:7.4.5)
+          docker update --cpuset-cpus 2 "$RID"
+          docker pull grafana/k6:0.57.0
+          cat > bench.js <<'JS'
+          import http from 'k6/http';
+          import { check } from 'k6';
+          import { Counter } from 'k6/metrics';
+          const ok=new Counter('successful_requests'), network=new Counter('network_errors'), server=new Counter('server_errors'), other=new Counter('other_errors');
+          let sampled=false;
+          export const options={summaryTrendStats:['avg','med','p(95)','p(99)','max'],vus:Number(__ENV.VUS),duration:__ENV.DURATION};
+          export default function(){
+              const r=http.get('http://127.0.0.1:8003/api/catalog/featured');
+              const valid=check(r,{'expected status':x=>x.status===200});
+              ok.add(valid?1:0);network.add(r.status===0?1:0);server.add(r.status>=500?1:0);other.add(!valid&&r.status!==0&&r.status<500?1:0);
+              if(!valid&&!sampled){sampled=true;console.warn(JSON.stringify({status:r.status,error:r.error,body:String(r.body).slice(0,250)}));}
+          }
+          JS
+          chmod 644 bench.js
+          trap 'docker rm -f lab-octane >/dev/null 2>&1 || true' EXIT
+          run_k6() {
+            docker run --rm --network host --cpuset-cpus 3 -v "$PWD/bench.js:/bench.js:ro" -v "$PWD/results:/results" -e VUS="$1" -e DURATION="$2" grafana/k6:0.57.0 run --quiet --summary-export "/results/$3.json" /bench.js
+          }
+          for variant in $(python3 -c 'import sys; v=["baseline","persistent","single-worker","reconnect","predis"]; i=int(sys.argv[1])-1; print(*(v[i:]+v[:i]))' "$REP"); do
+            CLIENT=phpredis; PERSISTENT=false; RECONNECT=false; WORKERS=2
+            case "$variant" in
+              persistent) PERSISTENT=true;;
+              single-worker) WORKERS=1;;
+              reconnect) RECONNECT=true;;
+              predis) CLIENT=predis;;
+            esac
+            for vus in 10 250; do
+              key="$variant-$vus-$REP"
+              docker exec "$RID" redis-cli SET featured '[{"id":42,"name":"Product 42"}]' EX 7200
+              docker run -d --name lab-octane --network host --cpuset-cpus 0,1 --memory 2g --health-cmd 'curl -fsS http://127.0.0.1:8003/api/ping' -e APP_ENV=production -e APP_DEBUG=false -e APP_KEY=base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= -e SESSION_DRIVER=array -e CACHE_STORE=array -e REDIS_URL=redis://127.0.0.1:56379 -e REDIS_PREFIX= -e REDIS_DB=0 -e REDIS_CLIENT="$CLIENT" -e LAB_REDIS_PERSISTENT="$PERSISTENT" -e LAB_RECONNECT="$RECONNECT" --entrypoint php lab-octane artisan octane:start --server=frankenphp --host=127.0.0.1 --port=8003 --workers="$WORKERS" --max-requests=1000
+              ready=false
+              for i in $(seq 1 30); do if curl -fsS http://127.0.0.1:8003/api/ping; then ready=true; break; fi; sleep 1; done
+              if [ "$ready" = true ] && curl -fsS http://127.0.0.1:8003/api/catalog/featured | python3 -c 'import json,sys; assert json.load(sys.stdin)==[{"id":42,"name":"Product 42"}]'; then
+                run_k6 "$vus" 30s "$key-warmup" > "results/$key-warmup.log" 2>&1 || true
+                docker exec lab-octane cat /sys/fs/cgroup/cpu.stat /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.peak > "results/$key-before.txt" 2>&1 || true
+                run_k6 "$vus" 60s "$key" > "results/$key-k6.log" 2>&1 || true
+                docker exec lab-octane cat /sys/fs/cgroup/cpu.stat /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.peak > "results/$key-after.txt" 2>&1 || true
+              else
+                echo 'Smoke failed' > "results/$key-smoke-failed.txt"
+              fi
+              docker inspect lab-octane --format '{{json .State}}' > "results/$key-state.json"
+              docker logs lab-octane > "results/$key-container.log" 2>&1 || true
+              docker exec lab-octane sh -c 'if test -f /app/storage/logs/laravel.log; then grep -c "production.ERROR:" /app/storage/logs/laravel.log; tail -100 /app/storage/logs/laravel.log; fi' > "results/$key-exceptions.txt" 2>&1 || true
+              docker exec "$RID" redis-cli INFO > "results/$key-redis-info.txt"
+              docker rm -f lab-octane
+            done
+          done
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: redis-diagnostic-phase2-rep-${{ matrix.rep }}
+          path: results/
