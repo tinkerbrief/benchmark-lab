@@ -121,6 +121,43 @@ jobs:
             --format '{{.RepoTags}} {{.Id}} {{.RepoDigests}}' > results/runner/image-digests.txt
           echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) metadata captured"
 
+      - name: Capture dequeue wire commands
+        run: |
+          set -uo pipefail
+          say() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
+          say "capturing the literal Redis commands qbench issues"
+          docker rm -f wire-redis >/dev/null 2>&1 || true
+          docker run -d --name wire-redis --cpuset-cpus="0-1" --memory="2g" \
+            -p 6379:6379 redis:7.4.2-alpine \
+            redis-server --appendonly no --save "" >/dev/null
+          for _ in $(seq 1 30); do
+            docker exec wire-redis redis-cli ping 2>/dev/null | grep -q PONG && break
+            sleep 1
+          done
+
+          docker exec wire-redis redis-cli MONITOR > results/runner/wire-monitor.txt 2>&1 &
+          MON=$!
+          sleep 1
+          set +e
+          taskset -c 2,3 ./qbench -mode parity -engine redis -dsn 127.0.0.1:6379 \
+            --sync-mode everysec --consumer-prefix wireprobe \
+            > results/runner/wire-parity.stdout 2> results/runner/wire-parity.stderr
+          WIRE_RC=$?
+          set -e
+          sleep 1
+          docker stop wire-redis >/dev/null 2>&1 || true
+          wait "$MON" 2>/dev/null || true
+          docker rm -f wire-redis >/dev/null 2>&1 || true
+
+          grep -aoE '"(xadd|xreadgroup|xack|xgroup|xinfo|xpending|xautoclaim)"[^\r]*' \
+            results/runner/wire-monitor.txt > results/runner/wire-commands.txt || true
+          grep -a '"xreadgroup"' results/runner/wire-commands.txt \
+            > results/runner/wire-xreadgroup.txt || true
+          say "parity-only probe rc=$WIRE_RC; captured $(wc -l < results/runner/wire-commands.txt) command(s)"
+          grep -a '"xreadgroup"' results/runner/wire-commands.txt | head -2 || true
+          echo "BLOCK argument present in any XREADGROUP: $(grep -ac '"block"' results/runner/wire-xreadgroup.txt || true)"
+          exit 0
+
       - name: Run benchmark matrix
         env:
           REPS: ${{ steps.params.outputs.reps }}
@@ -185,11 +222,13 @@ jobs:
             # Hard per-invocation ceiling so no single cell can eat the job.
             hard_timeout=$(( warm + dur + 300 ))
 
-            "$SAMPLER" bench-engine "results/stats/${tag}_cgroup.csv" "$(( dur + 10 ))" 1 &
+            taskset -c 2,3 "$SAMPLER" bench-engine "results/stats/${tag}_cgroup.csv" "$(( dur + 10 ))" 1 &
             sampler_pid=$!
 
             set +e
-            timeout --signal=TERM --kill-after=15s "$hard_timeout" ./qbench \
+            # taskset keeps the load generator off the engine's CPUs 0-1; the
+            # timeout is the shell-level ceiling for this single invocation.
+            taskset -c 2,3 timeout --signal=TERM --kill-after=15s "$hard_timeout" ./qbench \
               --engine "$ENGINE" --dsn "$DSN" --sync-mode "$SYNC" \
               --workload "$workload" --producers "$producers" --workers "$workers" \
               --seed-count "$seed" --warmup-sec "$warm" --duration-sec "$dur" \

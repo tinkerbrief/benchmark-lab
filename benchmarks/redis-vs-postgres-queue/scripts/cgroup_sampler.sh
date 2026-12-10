@@ -49,9 +49,15 @@ resolve_cgroup || true
 
 read_field() { [ -f "$1" ] && tr -d '\n' < "$1" 2>/dev/null || echo ""; }
 stat_field() { [ -f "$1" ] && awk -v k="$2" '$1==k{print $2; exit}' "$1" 2>/dev/null || echo ""; }
-# io.stat lines are "MAJ:MIN rbytes=N wbytes=N rios=N wios=N ..."; sum across devices.
+# io.stat lines are "MAJ:MIN rbytes=N wbytes=N rios=N wios=N dbytes=N dios=N".
+# The key/value pairs are separated by "=", NOT ":", so match the whole
+# "key=" prefix and sum across every device mentioned.
 io_field() {
-  [ -f "$1" ] && awk -v k="$2" '{for(i=1;i<=NF;i++){n=index($i,":"); if(n>0 && substr($i,1,n-1)==k) s+=substr($i,n+1)+0}} END{print s+0}' "$1" 2>/dev/null || echo ""
+  [ -f "$1" ] && awk -v k="$2" '{
+    for (i = 1; i <= NF; i++) {
+      if (index($i, k "=") == 1) { s += substr($i, length(k) + 2) + 0 }
+    }
+  } END { print s + 0 }' "$1" 2>/dev/null || echo ""
 }
 
 start="$(date +%s)"

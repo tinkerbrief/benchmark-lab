@@ -219,7 +219,15 @@ func runPhase(parent context.Context, b QueueBackend, cfg PhaseConfig) (PhaseRes
 	res.OpTimeouts = opTimeouts.Load()
 	res.EnqueueOK, res.EnqueueErr = enqOK.Load(), enqErr.Load()
 	res.DequeueOK, res.DequeueErr, res.DequeueEmpty = deqOK.Load(), deqErr.Load(), deqEmpty.Load()
-	res.EnqueueLat, res.DequeueLat = enqLat, deqLat
+	// Taken under the same locks the workers append with: when the shutdown
+	// bound was exceeded a straggler may still be appending, and reading the
+	// slice headers unguarded there would be a data race.
+	muEnq.Lock()
+	res.EnqueueLat = append([]float64(nil), enqLat...)
+	muEnq.Unlock()
+	muDeq.Lock()
+	res.DequeueLat = append([]float64(nil), deqLat...)
+	muDeq.Unlock()
 
 	switch {
 	case parent.Err() != nil:
