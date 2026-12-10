@@ -42,19 +42,55 @@ type QueueBackend interface {
 	Close()
 }
 
+// NewBackend connects to the engine, retrying within initTimeout.
+//
+// A single connect attempt is not enough. The postgres image starts a
+// temporary server on a Unix socket while it runs initdb, stops it, and only
+// then starts the real server with TCP listening. A probe that succeeds
+// against the temporary server therefore proves nothing, and a first-connect
+// failure is expected rather than exceptional. Any backend that is not yet
+// accepting connections is retried until the bound expires, so a slow container
+// start produces a slower run instead of a failed cell.
 func NewBackend(ctx context.Context, engine, dsn, syncMode string, initTimeout time.Duration) (QueueBackend, error) {
-	ictx, cancel := context.WithTimeout(ctx, initTimeout)
-	defer cancel()
+	deadline := time.Now().Add(initTimeout)
+	backoff := 250 * time.Millisecond
+	var lastErr error
 
+	for attempt := 1; ; attempt++ {
+		attemptCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		b, err := dialBackend(attemptCtx, engine, dsn, syncMode)
+		cancel()
+		if err == nil {
+			return b, nil
+		}
+		lastErr = err
+
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			return nil, fmt.Errorf("could not connect to %s after %d attempt(s) in %s: %w",
+				engine, attempt, initTimeout, lastErr)
+		}
+		select {
+		case <-time.After(backoff):
+		case <-ctx.Done():
+			return nil, lastErr
+		}
+		if backoff < 2*time.Second {
+			backoff *= 2
+		}
+	}
+}
+
+func dialBackend(ctx context.Context, engine, dsn, syncMode string) (QueueBackend, error) {
 	switch engine {
 	case "redis":
 		b := NewRedisBackend(dsn)
-		if err := b.Ping(ictx); err != nil {
+		if err := b.Ping(ctx); err != nil {
+			b.Close()
 			return nil, err
 		}
 		return b, nil
 	case "postgres":
-		return NewPostgresBackend(ictx, dsn, syncMode)
+		return NewPostgresBackend(ctx, dsn, syncMode)
 	default:
 		return nil, fmt.Errorf("unknown engine %q", engine)
 	}

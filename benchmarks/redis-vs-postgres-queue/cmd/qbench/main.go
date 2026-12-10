@@ -156,7 +156,7 @@ func realMain() int {
 	durationSec := flag.Int("duration-sec", 20, "measured seconds")
 	outJSON := flag.String("out-json", "", "output JSON path")
 
-	initTimeoutSec := flag.Int("init-timeout-sec", 30, "bound for connecting to the engine")
+	initTimeoutSec := flag.Int("init-timeout-sec", 60, "bound for connecting to the engine (retried inside this bound)")
 	parityTimeoutSec := flag.Int("parity-timeout-sec", 120, "bound for each parity check")
 	resetTimeoutSec := flag.Int("reset-timeout-sec", 120, "bound for a queue reset")
 	seedTimeoutSec := flag.Int("seed-timeout-sec", 600, "bound for seeding")

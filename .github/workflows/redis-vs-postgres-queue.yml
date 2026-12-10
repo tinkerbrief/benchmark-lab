@@ -185,8 +185,8 @@ jobs:
                 docker run -d --name bench-engine --cpuset-cpus="0-1" --memory="2g" \
                   -p 6379:6379 redis:7.4.2-alpine \
                   redis-server --appendonly yes --appendfsync "$fs" --save "" >/dev/null
-                for _ in $(seq 1 30); do
-                  docker exec bench-engine redis-cli ping 2>/dev/null | grep -q PONG && break
+                for _ in $(seq 1 60); do
+                  docker exec bench-engine redis-cli -h 127.0.0.1 ping 2>/dev/null | grep -q PONG && break
                   sleep 1
                 done
                 ENGINE="redis"; SYNC="$fs"; DSN="127.0.0.1:6379"
@@ -197,10 +197,22 @@ jobs:
                 docker run -d --name bench-engine --cpuset-cpus="0-1" --memory="2g" \
                   -e POSTGRES_USER=bench -e POSTGRES_PASSWORD=bench -e POSTGRES_DB=bench \
                   -p 5432:5432 postgres:17.2-alpine >/dev/null
-                for _ in $(seq 1 60); do
-                  docker exec bench-engine pg_isready -U bench -d bench >/dev/null 2>&1 && break
+                # -h 127.0.0.1 forces a TCP probe. During initdb the image runs
+                # a temporary server that listens on a Unix socket ONLY, so a
+                # socket probe reports ready while the real TCP listener does
+                # not exist yet and the first real connection dies with
+                # "unexpected EOF".
+                PG_READY=0
+                for _ in $(seq 1 90); do
+                  if docker exec bench-engine pg_isready -h 127.0.0.1 -p 5432 -U bench -d bench >/dev/null 2>&1; then
+                    PG_READY=1; break
+                  fi
                   sleep 1
                 done
+                if [ "$PG_READY" -ne 1 ]; then
+                  say "WARN: postgres not accepting TCP within 90s; last 20 log lines follow"
+                  docker logs bench-engine 2>&1 | tail -20 || true
+                fi
                 ENGINE="postgres"; SYNC="$sc"
                 DSN="postgres://bench:bench@127.0.0.1:5432/bench?sslmode=disable"
                 ;;
@@ -247,6 +259,9 @@ jobs:
 
             docker stats --no-stream bench-engine > "results/stats/${tag}_docker_stats.txt" 2>&1 || true
             docker inspect bench-engine --format '{{json .State}}' > "results/stats/${tag}_engine_state.json" 2>&1 || true
+            # Engine logs are captured before the container is destroyed: when a
+            # cell fails, the reason is usually only in here.
+            docker logs bench-engine > "results/logs/${tag}_engine.log" 2>&1 || true
             docker rm -f -v bench-engine >/dev/null 2>&1 || true
 
             if [ "$rc" -eq 0 ]; then
