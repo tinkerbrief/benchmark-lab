@@ -149,13 +149,16 @@ jobs:
           wait "$MON" 2>/dev/null || true
           docker rm -f wire-redis >/dev/null 2>&1 || true
 
-          grep -aoE '"(xadd|xreadgroup|xack|xgroup|xinfo|xpending|xautoclaim)"[^\r]*' \
+          # Keep the whole monitor line: a character class such as [^\\r] would
+          # truncate at the first "r" in the command.
+          grep -aE '"(xadd|xreadgroup|xack|xgroup|xinfo|xpending|xautoclaim)"' \
             results/runner/wire-monitor.txt > results/runner/wire-commands.txt || true
           grep -a '"xreadgroup"' results/runner/wire-commands.txt \
             > results/runner/wire-xreadgroup.txt || true
-          say "parity-only probe rc=$WIRE_RC; captured $(wc -l < results/runner/wire-commands.txt) command(s)"
-          grep -a '"xreadgroup"' results/runner/wire-commands.txt | head -2 || true
-          echo "BLOCK argument present in any XREADGROUP: $(grep -ac '"block"' results/runner/wire-xreadgroup.txt || true)"
+          XRG=$(grep -ac . results/runner/wire-xreadgroup.txt || true)
+          BLK=$(grep -ac '"block"' results/runner/wire-xreadgroup.txt || true)
+          say "parity-only probe rc=$WIRE_RC; captured $(grep -ac . results/runner/wire-commands.txt || true) queue command(s), $XRG XREADGROUP(s), $BLK with a BLOCK argument"
+          head -1 results/runner/wire-xreadgroup.txt || true
           exit 0
 
       - name: Run benchmark matrix
