@@ -43,6 +43,6 @@ Stateless JSON; identical response schema, data, validation and negative tests. 
 - [ ] Lock versions, Docker Compose, shared SQL seed, k6 and runner workflow
 - [ ] Parity checks, smoke test, pilot and protocol freeze
 - [ ] Full paired experiments, raw data, analysis and limitations
-- [ ] Publish bilingual article and reproducibility links
+- [ ] Publish English article and reproducibility links
 
 Planned structure: benchmarks/laravel-php-vs-go/{laravel-php,laravel-go,database,load-tests,scripts,results}; .github/workflows/laravel-benchmark.yml. These directories are implementation work, not existing results. No production credentials or real user data.
