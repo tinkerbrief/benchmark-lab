@@ -46,3 +46,8 @@ Stateless JSON; identical response schema, data, validation and negative tests. 
 - [ ] Publish English article and reproducibility links
 
 Planned structure: benchmarks/laravel-php-vs-go/{laravel-php,laravel-go,database,load-tests,scripts,results}; .github/workflows/laravel-benchmark.yml. These directories are implementation work, not existing results. No production credentials or real user data.
+
+
+## PostgreSQL vs MySQL (ART-015)
+
+The [dedicated benchmark repository](https://github.com/tinkerbrief/postgresql-vs-mysql-benchmark) provides the Go harness, methodology, measured results, run-to-source mapping and reproducibility checks for [the published TinkerBrief comparison](https://tinkerbrief.com/postgresql-vs-mysql/). Download the original source and all 15 raw-event ZIP parts from [release v1.0.0](https://github.com/tinkerbrief/postgresql-vs-mysql-benchmark/releases/tag/v1.0.0). Both distribution sources contain the same recorded experiment; results are specific to the tested versions, configurations and shared VM. Original code is MIT-licensed; original synthetic data and results are CC BY 4.0.
