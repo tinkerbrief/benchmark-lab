@@ -1,0 +1,49 @@
+{
+  "name": "ART-024 scheduled CPU burst",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": { "interval": [{ "field": "minutes", "minutesInterval": 1 }] }
+      },
+      "id": "b2c3d4e5-0001-4000-8000-000000000001",
+      "name": "Schedule Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 0]
+    },
+    {
+      "parameters": {
+        "jsCode": "const iters = 3000000;\nconst runId = 'scheduled';\nlet x = 0;\nconst t0 = Date.now();\nfor (let i = 0; i < iters; i++) {\n  x = (x + (((i * 2654435761) >>> 0) % 97)) % 1000003;\n  x ^= x << 13;\n  x ^= x >>> 17;\n}\nx = Math.abs(x);\nreturn [{ json: { ok: true, marker: 'ART024-SCHED', run_id: runId, iters, checksum: x, elapsed_ms: Date.now() - t0 } }];"
+      },
+      "id": "b2c3d4e5-0002-4000-8000-000000000002",
+      "name": "CPU burst",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [220, 0]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            { "id": "s1", "name": "ok", "value": "={{ $json.ok }}", "type": "boolean" },
+            { "id": "s2", "name": "marker", "value": "={{ $json.marker }}", "type": "string" },
+            { "id": "s3", "name": "checksum", "value": "={{ $json.checksum }}", "type": "number" },
+            { "id": "s4", "name": "elapsed_ms", "value": "={{ $json.elapsed_ms }}", "type": "number" }
+          ]
+        },
+        "includeOtherFields": false
+      },
+      "id": "b2c3d4e5-0003-4000-8000-000000000003",
+      "name": "Record result",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [440, 0]
+    }
+  ],
+  "connections": {
+    "Schedule Trigger": { "main": [[{ "node": "CPU burst", "type": "main", "index": 0 }]] },
+    "CPU burst": { "main": [[{ "node": "Record result", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1", "timezone": "Asia/Jakarta", "saveDataErrorExecution": "all", "saveDataSuccessExecution": "all", "saveManualExecutions": true },
+  "staticData": null
+}

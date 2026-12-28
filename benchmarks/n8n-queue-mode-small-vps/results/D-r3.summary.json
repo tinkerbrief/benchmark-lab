@@ -1,0 +1,27 @@
+{
+  "run_id": "D-r3",
+  "config": "queue-2w",
+  "rep": 3,
+  "started_at": "2026-12-27T03:07:19.913Z",
+  "requests": 200,
+  "concurrency": 16,
+  "iters": "3000000",
+  "driver_exit": 0,
+  "summary": {
+    "run_id": "D-r3",
+    "requests": 200,
+    "concurrency": 16,
+    "elapsed_s": 81.89,
+    "ok": 200,
+    "failed": 0,
+    "throughput_per_min": 146.5,
+    "latency_ms": {
+      "p50": 4695,
+      "p95": 25640,
+      "p99": 28367,
+      "max": 29415
+    },
+    "healthz_probes": 81,
+    "healthz_p95_ms": 104
+  }
+}

@@ -1,0 +1,7 @@
+iso,container,cpu_percent,mem_usage,mem_percent,net_io,block_io,pids
+2026-12-27T02:24:53Z,art024-queue-2w-worker-2-1|0.04%|298.6MiB / 3.301GiB|8.83%|1.27MB / 1.75MB|0B / 483kB|23
+2026-12-27T02:24:53Z,art024-queue-2w-worker-1-1|0.58%|293.3MiB / 3.301GiB|8.68%|1.33MB / 1.85MB|0B / 512kB|23
+2026-12-27T02:24:53Z,art024-queue-2w-n8n-1|0.17%|339.3MiB / 3.301GiB|10.04%|4.87MB / 5.42MB|86kB / 49.6MB|23
+2026-12-27T02:24:53Z,art024-queue-2w-postgres-1|0.14%|39.5MiB / 3.301GiB|1.17%|7.62MB / 6.06MB|10.6MB / 11.1MB|9
+2026-12-27T02:24:53Z,art024-queue-2w-redis-1|0.64%|4.5MiB / 3.301GiB|0.13%|1.2MB / 1.25MB|430kB / 717kB|6
+2026-12-27T02:24:53Z,HOST,load1=20.98,mem_used_MB=1569/3379,,,,

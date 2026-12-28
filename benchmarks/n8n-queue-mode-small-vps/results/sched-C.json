@@ -1,0 +1,8 @@
+{
+  "config": "queue-1w",
+  "since": "2026-12-27T01:55:37.742Z",
+  "window_s": 130,
+  "rows": [
+    "trigger|success|2|649|1040"
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "run_id": "D-r2",
+  "config": "queue-2w",
+  "rep": 2,
+  "started_at": "2026-12-27T02:41:39.447Z",
+  "requests": 200,
+  "concurrency": 16,
+  "iters": "3000000",
+  "driver_exit": 0,
+  "summary": {
+    "run_id": "D-r2",
+    "requests": 200,
+    "concurrency": 16,
+    "elapsed_s": 67.9,
+    "ok": 200,
+    "failed": 0,
+    "throughput_per_min": 176.7,
+    "latency_ms": {
+      "p50": 4428,
+      "p95": 13412,
+      "p99": 16058,
+      "max": 16354
+    },
+    "healthz_probes": 67,
+    "healthz_p95_ms": 44
+  }
+}

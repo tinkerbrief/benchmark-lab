@@ -1,0 +1,7 @@
+iso,container,cpu_percent,mem_usage,mem_percent,net_io,block_io,pids
+2026-12-27T01:44:17Z,art024-regular-capped-n8n-1|1.16%|352.6MiB / 3.301GiB|10.43%|5.08MB / 7.02MB|176kB / 50.4MB|24
+2026-12-27T01:44:17Z,art024-regular-capped-postgres-1|13.12%|36.79MiB / 3.301GiB|1.09%|6.82MB / 4.94MB|10.4MB / 12.4MB|8
+2026-12-27T01:44:17Z,HOST,load1=2.38,mem_used_MB=960/3379,,,,
+2026-12-27T01:44:20Z,art024-regular-capped-n8n-1|41.86%|352.5MiB / 3.301GiB|10.43%|5.1MB / 7.06MB|176kB / 50.4MB|25
+2026-12-27T01:44:20Z,art024-regular-capped-postgres-1|32.06%|36.59MiB / 3.301GiB|1.08%|6.86MB / 4.96MB|10.4MB / 12.6MB|8
+2026-12-27T01:44:20Z,HOST,load1=2.99,mem_used_MB=968/3379,,,,

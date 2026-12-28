@@ -1,0 +1,40 @@
+iso,container,cpu_percent,mem_usage,mem_percent,net_io,block_io,pids
+2026-12-27T03:01:31Z,art024-regular-capped-n8n-1|1.12%|701.7MiB / 3.301GiB|20.76%|2.22MB / 440kB|0B / 49MB|24
+2026-12-27T03:01:31Z,art024-regular-capped-postgres-1|5.06%|32.06MiB / 3.301GiB|0.95%|509kB / 2.23MB|0B / 598kB|8
+2026-12-27T03:01:31Z,HOST,load1=1.36,mem_used_MB=1318/3379,,,,
+2026-12-27T03:01:35Z,art024-regular-capped-n8n-1|436.31%|692.9MiB / 3.301GiB|20.50%|2.5MB / 1.04MB|0B / 49MB|24
+2026-12-27T03:01:35Z,art024-regular-capped-postgres-1|26.16%|32.92MiB / 3.301GiB|0.97%|911kB / 2.41MB|0B / 1.47MB|8
+2026-12-27T03:01:35Z,HOST,load1=1.36,mem_used_MB=1342/3379,,,,
+2026-12-27T03:01:38Z,art024-regular-capped-n8n-1|408.66%|716.6MiB / 3.301GiB|21.20%|2.65MB / 1.36MB|0B / 49MB|25
+2026-12-27T03:01:38Z,art024-regular-capped-postgres-1|27.17%|33.66MiB / 3.301GiB|1.00%|1.31MB / 2.59MB|0B / 2.38MB|8
+2026-12-27T03:01:38Z,HOST,load1=1.49,mem_used_MB=1347/3379,,,,
+2026-12-27T03:01:41Z,art024-regular-capped-n8n-1|398.69%|748MiB / 3.301GiB|22.13%|2.84MB / 1.79MB|0B / 49MB|25
+2026-12-27T03:01:41Z,art024-regular-capped-postgres-1|26.14%|33.82MiB / 3.301GiB|1.00%|1.61MB / 2.73MB|0B / 3.01MB|8
+2026-12-27T03:01:41Z,HOST,load1=1.93,mem_used_MB=1369/3379,,,,
+2026-12-27T03:01:44Z,art024-regular-capped-n8n-1|471.23%|752MiB / 3.301GiB|22.25%|3.13MB / 2.41MB|0B / 49MB|25
+2026-12-27T03:01:44Z,art024-regular-capped-postgres-1|55.07%|33.95MiB / 3.301GiB|1.00%|2.13MB / 2.97MB|0B / 3.91MB|8
+2026-12-27T03:01:44Z,HOST,load1=1.93,mem_used_MB=1372/3379,,,,
+2026-12-27T03:01:48Z,art024-regular-capped-n8n-1|417.16%|681.7MiB / 3.301GiB|20.17%|3.31MB / 2.82MB|0B / 49MB|25
+2026-12-27T03:01:48Z,art024-regular-capped-postgres-1|26.01%|34.01MiB / 3.301GiB|1.01%|2.89MB / 3.31MB|0B / 5.33MB|8
+2026-12-27T03:01:48Z,HOST,load1=2.10,mem_used_MB=1299/3379,,,,
+2026-12-27T03:01:51Z,art024-regular-capped-n8n-1|345.70%|688.7MiB / 3.301GiB|20.38%|3.56MB / 3.38MB|0B / 49MB|32
+2026-12-27T03:01:51Z,art024-regular-capped-postgres-1|24.20%|34.73MiB / 3.301GiB|1.03%|3.47MB / 3.57MB|0B / 6.32MB|8
+2026-12-27T03:01:51Z,HOST,load1=2.25,mem_used_MB=1274/3379,,,,
+2026-12-27T03:01:55Z,art024-regular-capped-n8n-1|348.37%|684.6MiB / 3.301GiB|20.26%|3.91MB / 4.14MB|0B / 49MB|25
+2026-12-27T03:01:55Z,art024-regular-capped-postgres-1|55.85%|34.62MiB / 3.301GiB|1.02%|3.86MB / 3.75MB|0B / 6.93MB|8
+2026-12-27T03:01:55Z,HOST,load1=2.25,mem_used_MB=1284/3379,,,,
+2026-12-27T03:01:58Z,art024-regular-capped-n8n-1|444.34%|680.9MiB / 3.301GiB|20.15%|4.2MB / 4.77MB|0B / 49.8MB|24
+2026-12-27T03:01:58Z,art024-regular-capped-postgres-1|30.65%|34.7MiB / 3.301GiB|1.03%|4.46MB / 4.02MB|0B / 7.88MB|8
+2026-12-27T03:01:58Z,HOST,load1=3.03,mem_used_MB=1300/3379,,,,
+2026-12-27T03:02:02Z,art024-regular-capped-n8n-1|386.72%|681.7MiB / 3.301GiB|20.17%|4.48MB / 5.38MB|0B / 49.8MB|25
+2026-12-27T03:02:02Z,art024-regular-capped-postgres-1|28.53%|34.61MiB / 3.301GiB|1.02%|5.06MB / 4.29MB|0B / 8.83MB|8
+2026-12-27T03:02:02Z,HOST,load1=3.19,mem_used_MB=1307/3379,,,,
+2026-12-27T03:02:05Z,art024-regular-capped-n8n-1|474.48%|681.4MiB / 3.301GiB|20.16%|4.73MB / 5.93MB|0B / 49.8MB|24
+2026-12-27T03:02:05Z,art024-regular-capped-postgres-1|53.95%|35.5MiB / 3.301GiB|1.05%|5.62MB / 4.55MB|0B / 9.68MB|9
+2026-12-27T03:02:05Z,HOST,load1=3.19,mem_used_MB=1315/3379,,,,
+2026-12-27T03:02:09Z,art024-regular-capped-n8n-1|397.44%|695.9MiB / 3.301GiB|20.59%|4.98MB / 6.48MB|0B / 49.8MB|26
+2026-12-27T03:02:09Z,art024-regular-capped-postgres-1|23.12%|34.99MiB / 3.301GiB|1.04%|6.12MB / 4.78MB|0B / 10.5MB|8
+2026-12-27T03:02:09Z,HOST,load1=3.18,mem_used_MB=1302/3379,,,,
+2026-12-27T03:02:12Z,art024-regular-capped-n8n-1|367.75%|697.4MiB / 3.301GiB|20.63%|5.12MB / 6.78MB|0B / 49.8MB|25
+2026-12-27T03:02:12Z,art024-regular-capped-postgres-1|17.26%|35MiB / 3.301GiB|1.04%|6.66MB / 5.02MB|0B / 11.6MB|8
+2026-12-27T03:02:12Z,HOST,load1=3.16,mem_used_MB=1316/3379,,,,

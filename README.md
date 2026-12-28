@@ -51,3 +51,7 @@ Planned structure: benchmarks/laravel-php-vs-go/{laravel-php,laravel-go,database
 ## PostgreSQL vs MySQL (ART-015)
 
 The [dedicated benchmark repository](https://github.com/tinkerbrief/postgresql-vs-mysql-benchmark) provides the Go harness, methodology, measured results, run-to-source mapping and reproducibility checks for [the published TinkerBrief comparison](https://tinkerbrief.com/postgresql-vs-mysql/). Download the original source and all 15 raw-event ZIP parts from [release v1.0.0](https://github.com/tinkerbrief/postgresql-vs-mysql-benchmark/releases/tag/v1.0.0). Both distribution sources contain the same recorded experiment; results are specific to the tested versions, configurations and shared VM. Original code is MIT-licensed; original synthetic data and results are CC BY 4.0.
+
+## n8n Queue Mode on a Small VPS (ART-024)
+
+The [reproduction package](benchmarks/n8n-queue-mode-small-vps/) contains the pinned Compose configurations, n8n workflow definitions, load and sampling scripts, raw request/resource CSVs, run summaries and independent analysis for the 2-vCPU local-VM experiment. Its measurements are specific to the recorded n8n/PostgreSQL/Redis versions and local guest; they are not a public-VPS performance guarantee.

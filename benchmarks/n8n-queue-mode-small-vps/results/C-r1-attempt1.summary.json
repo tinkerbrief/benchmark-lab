@@ -1,0 +1,27 @@
+{
+  "run_id": "C-r1",
+  "config": "queue-1w",
+  "rep": 1,
+  "started_at": "2026-12-27T01:48:10.987Z",
+  "requests": 200,
+  "concurrency": 16,
+  "iters": "3000000",
+  "driver_exit": 0,
+  "summary": {
+    "run_id": "C-r1",
+    "requests": 200,
+    "concurrency": 16,
+    "elapsed_s": 410.63,
+    "ok": 167,
+    "failed": 33,
+    "throughput_per_min": 24.4,
+    "latency_ms": {
+      "p50": 5052,
+      "p95": 6242,
+      "p99": 7023,
+      "max": 7236
+    },
+    "healthz_probes": 400,
+    "healthz_p95_ms": 10002
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "run_id": "A-r3",
+  "config": "regular-uncapped",
+  "rep": 3,
+  "started_at": "2026-12-27T03:05:09.703Z",
+  "requests": 200,
+  "concurrency": 16,
+  "iters": "3000000",
+  "driver_exit": 0,
+  "summary": {
+    "run_id": "A-r3",
+    "requests": 200,
+    "concurrency": 16,
+    "elapsed_s": 46.29,
+    "ok": 200,
+    "failed": 0,
+    "throughput_per_min": 259.2,
+    "latency_ms": {
+      "p50": 3517,
+      "p95": 5632,
+      "p99": 7409,
+      "max": 8163
+    },
+    "healthz_probes": 46,
+    "healthz_p95_ms": 123
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "run_id": "B-r2",
+  "config": "regular-capped",
+  "rep": 2,
+  "started_at": "2026-12-27T02:52:21.281Z",
+  "requests": 200,
+  "concurrency": 16,
+  "iters": "3000000",
+  "driver_exit": 0,
+  "summary": {
+    "run_id": "B-r2",
+    "requests": 200,
+    "concurrency": 16,
+    "elapsed_s": 47.78,
+    "ok": 200,
+    "failed": 0,
+    "throughput_per_min": 251.1,
+    "latency_ms": {
+      "p50": 3780,
+      "p95": 4640,
+      "p99": 5330,
+      "max": 5558
+    },
+    "healthz_probes": 47,
+    "healthz_p95_ms": 85
+  }
+}

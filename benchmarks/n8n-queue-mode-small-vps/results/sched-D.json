@@ -1,0 +1,7 @@
+{
+  "config": "queue-2w",
+  "since": "2026-12-27T02:24:48.037Z",
+  "window_s": 130,
+  "rows": [],
+  "note": "0 trigger executions started inside [02:24:48Z,02:26:58Z); SSH banner timed out during window (guest overloaded); backlog executions 229,230 started 02:27:35Z success; recovered by bounded DB query. Count call during window failed - do not treat as clean 0."
+}

@@ -1,0 +1,46 @@
+{
+  "name": "ART-024 webhook CPU burst",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "art024-burst",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "a1b2c3d4-0001-4000-8000-000000000001",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [0, 0],
+      "webhookId": "art024-burst-webhook"
+    },
+    {
+      "parameters": {
+        "jsCode": "const input = $input.first().json;\nconst body = input.body || {};\nconst iters = body.iters ?? 3000000;\nconst runId = body.run_id ?? 'smoke';\nlet x = 0;\nconst t0 = Date.now();\nfor (let i = 0; i < iters; i++) {\n  x = (x + (((i * 2654435761) >>> 0) % 97)) % 1000003;\n  x ^= x << 13;\n  x ^= x >>> 17;\n}\nx = Math.abs(x);\nreturn [{ json: { ok: true, marker: 'ART024', run_id: runId, iters, checksum: x, elapsed_ms: Date.now() - t0 } }];"
+      },
+      "id": "a1b2c3d4-0002-4000-8000-000000000002",
+      "name": "CPU burst",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [220, 0]
+    },
+    {
+      "parameters": {
+        "respondWith": "firstIncomingItem",
+        "options": { "responseCode": 200 }
+      },
+      "id": "a1b2c3d4-0003-4000-8000-000000000003",
+      "name": "Respond to Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [440, 0]
+    }
+  ],
+  "connections": {
+    "Webhook": { "main": [[{ "node": "CPU burst", "type": "main", "index": 0 }]] },
+    "CPU burst": { "main": [[{ "node": "Respond to Webhook", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1", "timezone": "Asia/Jakarta", "saveDataErrorExecution": "all", "saveDataSuccessExecution": "all", "saveManualExecutions": true },
+  "staticData": null
+}
